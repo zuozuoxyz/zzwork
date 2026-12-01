@@ -13,16 +13,27 @@ const CASE_FILES = [
   'info.mjs',
   'files.mjs',
   'changes.mjs',
+  'git-status.mjs',
   'settings.mjs',
   'session-chat.mjs',
   'session-prompt.mjs',
   'session-files.mjs',
   'features.mjs',
   'board.mjs',
+  'archive.mjs',
   'featuremap.mjs',
   'share.mjs',
   'terminal.mjs',
-  'security.mjs'
+  'security.mjs',
+  'watchdog.mjs',
+  'steering.mjs',
+  'stop.mjs',
+  'notes.mjs',
+  'notes-formats.mjs',
+  'notes-tabs.mjs',
+  'notes-sort.mjs',
+  'notes-trash.mjs',
+  'notes-changes.mjs'
 ]
 
 const filter = process.argv[2] || ''

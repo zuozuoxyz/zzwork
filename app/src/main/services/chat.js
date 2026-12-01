@@ -10,6 +10,7 @@ const changes = require('./changes')
 const remotefs = require('./remotefs')
 const sessionFiles = require('./sessionFiles')
 const { taskJoin, readTextFile, writeTaskTextFile, listTaskDir } = require('./taskfiles')
+const notes = require('./notes')
 
 const runs = new Map()
 // 后台 shell（Claude run_in_background 启动的常驻命令）：按会话归集，随会话 meta 持久化
@@ -636,7 +637,7 @@ async function init(taskId, sessionId) {
 
 function liveSnapshot(taskId, sessionId) {
   for (const [runId, entry] of runs) {
-    if (!entry || entry.taskId !== taskId || entry.sessionId !== sessionId) continue
+    if (!entry || entry.aborted || entry.taskId !== taskId || entry.sessionId !== sessionId) continue
     const snap = typeof entry.snapshot === 'function' ? entry.snapshot() : {}
     return {
       runId,
@@ -772,6 +773,9 @@ function stopShell(p) {
   return true
 }
 
+// 归档 = 已完成的非看板任务；只读，不允许继续对话（隐藏 ask 会话除外，保证 @ 仍可作答）
+const taskIsArchived = (t) => !!t && (t.scope || 'long') !== 'board' && t.status === 'done'
+
 async function send(p) {
   const S = getStore()
   const task = S.getTask(p.taskId)
@@ -781,6 +785,10 @@ async function send(p) {
     return { runId }
   }
   const session = resolveSession(S, p.taskId, p.sessionId)
+  if (taskIsArchived(task) && session && session.kind !== 'ask') {
+    post({ taskId: task.id, runId, type: 'done', error: '该任务已完成并归档，不能继续对话；可在左侧「归档」恢复为进行中' })
+    return { runId }
+  }
   const { agent, model, env } = await pickAgentModel(S, task, session)
   S.createRun({
     id: runId, taskId: task.id, sessionId: session.id, parentRunId: p.parentRunId || '',
@@ -789,7 +797,10 @@ async function send(p) {
   const entry = {
     kill: null, taskId: task.id, sessionId: session.id, childRunIds: new Set(),
     onFinish: p.onFinish || null, aborted: false, parentRunId: p.parentRunId || '',
-    startedAt: Date.now(), snapshot: null, asks: null
+    startedAt: Date.now(), snapshot: null, asks: null,
+    // 运行中插入：仅 claude 系列支持向运行中的进程追加 user 帧；其余走排队兜底。
+    // 首个 runner 挂载前到达的消息先缓冲（pendingInject），挂载后立即冲刷。
+    injectCapable: agent.id === 'claude-code', everMounted: false, pendingInject: []
   }
   runs.set(runId, entry)
   if (p.parentRunId && runs.has(p.parentRunId)) runs.get(p.parentRunId).childRunIds.add(runId)
@@ -800,6 +811,43 @@ async function send(p) {
     finishRun(runId, 'error', '')
   })
   return { runId, sessionId: session.id }
+}
+
+// 运行中插入：把用户新消息作为额外 user 帧写入仍在运行的 claude 进程（同一 run，不另起回合），
+// 立即落库并回显。执行体不支持（非 claude / 进程已结束 / 正处于 @@ASK 间隙）时返回 injected:false，
+// 由前端退回「排队，等本轮结束后再发」。
+async function inject(p) {
+  const S = getStore()
+  const runId = p && p.runId
+  const entry = runId ? runs.get(runId) : null
+  if (!entry || entry.aborted) return { injected: false }
+  const task = S.getTask(entry.taskId)
+  const session = S.getSession(entry.sessionId)
+  if (!task || !session) return { injected: false }
+  const text = p.text || ''
+  const savedFull = await persistAttachments({ task, attachments: Array.isArray(p.attachments) ? p.attachments : [] })
+  const saved = savedFull.map(({ dataUrl, ...rest }) => rest)
+  // 先写帧成功才落库，避免进程已不可写时留下重复消息。
+  // 首个 runner 挂载前（processRun 仍在做变更检测、尚未 spawn 执行体）先缓冲，挂载后立即冲刷；
+  // 非 claude 或挂载后再次到达但进程已结束 → 交给前端排队兜底。
+  if (typeof entry.inject === 'function') {
+    if (!entry.inject(text, savedFull)) return { injected: false }
+  } else if (entry.injectCapable && !entry.everMounted && !entry.aborted) {
+    entry.pendingInject.push({ text, atts: savedFull })
+  } else {
+    return { injected: false }
+  }
+  let mid = ''
+  try {
+    mid = S.addMessage(entry.taskId, 'user', text, {
+      sessionId: entry.sessionId, runId,
+      meta: { injected: true, ...(saved.length ? { attachments: saved } : {}) }
+    })
+    const chatLog = [text, saved.length ? '[图片] ' + saved.map((s) => s.name).join(', ') : ''].filter(Boolean).join('\n\n')
+    appendChatFile(task, 'user', chatLog || '(图片)', { sessionTitle: session.title })
+  } catch {}
+  post({ taskId: entry.taskId, sessionId: entry.sessionId, runId, type: 'user', text, messageId: mid, attachments: saved, injected: true })
+  return { injected: true, messageId: mid }
 }
 
 async function processRun({ runId, entry, task, session, agent, model, env: envIn, prompt, attachments, depth = 0 }) {
@@ -986,6 +1034,23 @@ function featureNetSummary(map) {
   return text
 }
 
+// 笔记库 / llmwiki 注入块：笔记库任务用「策展人」提示词，其余任务注入笔记概要 + @@WIKI 用法
+function notesBlock(task) {
+  let summary = ''
+  try { summary = notes.notesSummary() } catch {}
+  if (notes.isNotesVaultTask(task)) {
+    const parts = ['【笔记库】你正在「笔记库」中，只负责帮助用户记录、整理、检索、写作笔记；不要处理与笔记无关的编码或工程任务。']
+    if (summary) parts.push('现有笔记：\n' + summary)
+    parts.push('需要笔记原文时，可单独输出一行 @@WIKI{"q":"<检索问题>"}@@ 检索。')
+    parts.push('需要新建或更新笔记时，单独输出一行 @@NOTE{"op":"create|append|overwrite","title":"<笔记标题>","content":"<markdown 正文>"}@@（create 新建、append 追加到同名笔记、overwrite 整篇覆盖；系统会落盘并记录）。')
+    return parts.join('\n\n')
+  }
+  const noteHint = '当用户要求把内容记录/沉淀为知识笔记时，说明你建议把哪些内容加入笔记，并单独输出一行 @@NOTESUGGEST{"title":"<笔记标题建议>","content":"<建议加入的正文>"}@@。注意：你无权决定如何修改笔记，笔记智能体会自行判断是新建、追加、覆盖还是不记录（未要求时不要主动建议）。'
+  if (!summary) return '【知识库笔记·llmwiki】\n' + noteHint
+  return '【知识库笔记·llmwiki】用户维护的知识笔记（与这些主题相关时可参考）：\n' + summary +
+    '\n需要更具体的笔记细节时，单独输出一行 @@WIKI{"q":"<检索问题>"}@@ 检索笔记原文。\n' + noteHint
+}
+
 // 稳定 system：只放跨轮基本不变的内容（基座/简介/功能网络/记忆/关键信息/摘要/会话提示词）。
 // 易变内容（看板、工作区变更、跨任务清单）不进来，避免把 system 尾部的缓存打穿。
 async function buildSystem(S, task, session) {
@@ -1010,6 +1075,7 @@ async function buildSystem(S, task, session) {
   if (!remote) {
     const prompt = S.getSetting('session:prompt:' + task.id, '')
     if (prompt) parts.push('【本次会话提示词】\n' + prompt)
+    try { const nb = notesBlock(task); if (nb) parts.push(nb) } catch {}
   }
   return parts.join('\n\n')
 }
@@ -1071,15 +1137,34 @@ function stripAskMarkers(text) {
   return String(text || '').replace(/@@ASK[\s\S]*?@@/g, '')
 }
 
-// 流式安全过滤器：完整 @@ASK{...}@@ 直接移除；未完成的标记先暂存，避免半截协议泄漏到界面
+// 流式安全过滤器：完整 @@ASK/@@WIKI{...}@@ 直接移除；未完成的标记先暂存，避免半截协议泄漏到界面
 function makeAskFilter() {
   let hold = ''
+  const starts = ['@@ASK', '@@WIKI', '@@NOTE', '@@NOTESUGGEST']
+  const earliest = (buf, from) => {
+    let best = -1
+    for (const p of starts) { const i = buf.indexOf(p, from); if (i >= 0 && (best < 0 || i < best)) best = i }
+    return best
+  }
+  // 末尾可能是某个标记的前半截（如 `@@WI`）→ 暂存，避免半截标记泄漏到界面
+  const partialTail = (buf) => {
+    for (const p of starts) {
+      for (let k = 1; k < p.length; k++) {
+        if (buf.endsWith(p.slice(0, k))) return buf.length - k
+      }
+    }
+    return -1
+  }
   const process = (buf) => {
     let out = ''
     let i = 0
     while (i < buf.length) {
-      const s = buf.indexOf('@@ASK', i)
-      if (s < 0) { out += buf.slice(i); i = buf.length; break }
+      const s = earliest(buf, i)
+      if (s < 0) {
+        const pt = partialTail(buf.slice(i))
+        if (pt >= 0) return { out: out + buf.slice(i, i + pt), hold: buf.slice(i + pt) }
+        out += buf.slice(i); i = buf.length; break
+      }
       out += buf.slice(i, s)
       const close = buf.indexOf('}@@', s)
       if (close < 0) return { out, hold: buf.slice(s) }
@@ -1095,7 +1180,7 @@ function makeAskFilter() {
 
 function askTargetsLine(S, fromTaskId) {
   let tasks = [], groups = []
-  try { tasks = S.listTasks().filter((t) => (t.scope || 'long') !== 'board' && t.id !== fromTaskId) } catch {}
+  try { tasks = S.listTasks().filter((t) => (t.scope || 'long') !== 'board' && !notes.isNotesVaultTask(t) && t.id !== fromTaskId) } catch {}
   try { groups = S.listGroups() } catch {}
   if (!tasks.length) return ''
   let from = {}
@@ -1165,7 +1250,7 @@ function taskRefContext(S, fromTaskId, text, canAsk) {
   }
   if (!names.length) return ''
   let tasks = []
-  try { tasks = S.listTasks().filter((t) => (t.scope || 'long') !== 'board' && t.id !== fromTaskId) } catch {}
+  try { tasks = S.listTasks().filter((t) => (t.scope || 'long') !== 'board' && !notes.isNotesVaultTask(t) && t.id !== fromTaskId) } catch {}
   const resolve = (q) => tasks.find((x) => x.id === q) || tasks.find((x) => String(x.name) === q)
     || tasks.find((x) => String(x.name || '').toLowerCase() === q.toLowerCase())
     || tasks.find((x) => String(x.name || '').includes(q)) || null
@@ -1196,7 +1281,7 @@ function taskRefContext(S, fromTaskId, text, canAsk) {
 function resolveAskTarget(S, spec) {
   const q = String(spec || '').trim()
   if (!q) return null
-  const list = S.listTasks().filter((t) => (t.scope || 'long') !== 'board')
+  const list = S.listTasks().filter((t) => (t.scope || 'long') !== 'board' && !notes.isNotesVaultTask(t))
   return list.find((x) => x.id === q)
     || list.find((x) => String(x.name) === q)
     || list.find((x) => String(x.name || '').toLowerCase() === q.toLowerCase())
@@ -1224,6 +1309,111 @@ function formatAskAnswers(answers) {
   return `【跨任务询问结果】\n${blocks.join('\n\n')}\n\n请基于以上信息继续完成原任务；如仍缺少其他任务的信息，可继续输出 @@ASK 协议。`
 }
 
+// ── llmwiki 检索（@@WIKI 协议）──
+// 任务在需要笔记知识时输出 @@WIKI{"q":"..."}@@，主进程对笔记做只读检索并把相关片段补回，继续作答。
+const WIKI_MARKER_RE = /@@WIKI\s*(\{[\s\S]*?\})@@/g
+function parseWikiMarkers(text) {
+  const out = []
+  const s = String(text || '')
+  WIKI_MARKER_RE.lastIndex = 0
+  let m
+  while ((m = WIKI_MARKER_RE.exec(s)) !== null) {
+    try { const o = JSON.parse(m[1]); if (o && o.q != null) out.push({ q: String(o.q).trim() }) } catch {}
+  }
+  return out
+}
+function stripWikiMarkers(text) { return String(text || '').replace(/@@WIKI[\s\S]*?@@/g, '') }
+function stripProtoMarkers(text) { return stripNoteSuggestMarkers(stripNoteMarkers(stripWikiMarkers(stripAskMarkers(text)))) }
+function formatWikiResults(results) {
+  const blocks = (results || []).filter((r) => r && Array.isArray(r.results) && r.results.length).map((r) => {
+    const list = r.results.map((n) => `--- 《${n.name}》 ---\n${n.excerpt}`).join('\n\n')
+    return `问题：${r.q}\n相关笔记：\n${list}`
+  })
+  if (!blocks.length) return ''
+  return `【llmwiki 检索结果 · 来自笔记】\n${blocks.join('\n\n')}\n\n请基于以上笔记内容作答；如需其它主题，可继续输出 @@WIKI 协议。`
+}
+
+// ── 写笔记（@@NOTE 协议）──
+// 任务不能直接写笔记目录（沙箱之外）：输出 @@NOTE，由主进程落盘到笔记库并记录到其隐藏会话。
+const NOTE_MARKER_RE = /@@NOTE\s*(\{[\s\S]*?\})@@/g
+function parseNoteMarkers(text) {
+  const out = []
+  const s = String(text || '')
+  NOTE_MARKER_RE.lastIndex = 0
+  let m
+  while ((m = NOTE_MARKER_RE.exec(s)) !== null) {
+    try {
+      const o = JSON.parse(m[1])
+      if (o && o.title != null) {
+        out.push({ op: String(o.op || 'create'), title: String(o.title), content: String(o.content == null ? '' : o.content) })
+      }
+    } catch {}
+  }
+  return out
+}
+function stripNoteMarkers(text) { return String(text || '').replace(/@@NOTE[\s\S]*?@@/g, '') }
+const NOTE_OP_LABEL = { create: '新建', append: '追加', overwrite: '覆盖' }
+function formatNoteResults(results) {
+  const list = (results || []).filter((r) => r && r.ok !== false && r.name)
+  if (!list.length) return ''
+  return `【笔记操作结果】\n${list.map((r) => `已${NOTE_OP_LABEL[r.action] || '更新'}笔记《${r.name}》`).join('\n')}\n\n已写入知识库笔记，请继续完成原任务。`
+}
+
+// ── 建议写笔记（@@NOTESUGGEST 协议）──
+// 其他任务无权决定如何改笔记：只能把内容「建议」给笔记智能体（笔记库的隐藏会话），
+// 由笔记智能体自行判断是否/如何更新（新建/追加/覆盖/不记录）。
+const NOTE_SUGGEST_RE = /@@NOTESUGGEST\s*(\{[\s\S]*?\})@@/g
+function parseNoteSuggestMarkers(text) {
+  const out = []
+  const s = String(text || '')
+  NOTE_SUGGEST_RE.lastIndex = 0
+  let m
+  while ((m = NOTE_SUGGEST_RE.exec(s)) !== null) {
+    try {
+      const o = JSON.parse(m[1])
+      if (o && (o.title != null || o.content != null)) {
+        out.push({ title: String(o.title || ''), content: String(o.content == null ? '' : o.content) })
+      }
+    } catch {}
+  }
+  return out
+}
+function stripNoteSuggestMarkers(text) { return String(text || '').replace(/@@NOTESUGGEST[\s\S]*?@@/g, '') }
+function formatNoteSuggestResults(results) {
+  const list = (results || []).filter(Boolean)
+  if (!list.length) return ''
+  const lines = list.map((r) => r.ok === false
+    ? `建议笔记《${r.title || '?'}》未处理：${r.error || '未知原因'}`
+    : `建议笔记《${r.title || '?'}》：笔记智能体已评估${r.answer ? '并处理——' + String(r.answer).slice(0, 300) : ''}`)
+  return `【笔记建议结果】（笔记智能体已自行决定是否/如何更新笔记）\n${lines.join('\n')}\n\n如需补充或修正，可再次建议。`
+}
+
+// 把「建议」交给笔记智能体：在笔记库隐藏会话里真实跑一轮 AI，由它决定并落盘
+async function suggestNote({ fromTaskId, title, content, depth = 1 }) {
+  const S = getStore()
+  let vault
+  try { vault = notes.ensureVault() } catch { vault = null }
+  if (!vault || !vault.taskId) return { ok: false, title, error: '笔记库不可用' }
+  if (vault.taskId === fromTaskId) return { ok: false, title, error: '笔记库不通过建议写入' }
+  const from = fromTaskId ? S.getTask(fromTaskId) : null
+  const fromName = from ? from.name : '其他任务'
+  let sess
+  try { sess = notes.noteOpsSession(S, vault.taskId) } catch { sess = null }
+  if (!sess) return { ok: false, title, error: '笔记操作会话不可用' }
+  const suggestion = `【笔记建议 · 来自任务「${fromName}」】\n邻近任务建议把以下内容沉淀为知识笔记（标题建议：${title || '未命名'}）。\n请自行判断是否值得加入笔记库，以及应新建、追加到同名笔记、整篇覆盖，还是不必记录；若需要，用 @@NOTE 协议落盘。\n\n内容：\n${content || ''}`
+  const answer = await new Promise((resolve) => {
+    let settled = false
+    const done = (v) => { if (!settled) { settled = true; resolve(String(v || '')) } }
+    try {
+      send({ taskId: vault.taskId, sessionId: sess.id, text: suggestion, depth, onFinish: (r) => done(r && r.result) })
+        .then((x) => { if (!x || !x.runId) done('') })
+        .catch(() => done(''))
+    } catch { done('') }
+  })
+  if (!answer.trim()) return { ok: false, title, error: '笔记智能体未响应（可能未配置模型）' }
+  return { ok: true, title, answer }
+}
+
 async function askTask({ fromTaskId, targetTaskId, targetName, question, depth = 1 }) {
   const S = getStore()
   const from = fromTaskId ? S.getTask(fromTaskId) : null
@@ -1231,6 +1421,7 @@ async function askTask({ fromTaskId, targetTaskId, targetName, question, depth =
   const target = targetTaskId ? S.getTask(targetTaskId) : resolveAskTarget(S, targetName)
   if (!target) return { ok: false, unresolved: true, task: targetName || targetTaskId || '', q: question, error: '未找到该任务' }
   if ((target.scope || 'long') === 'board') return { ok: false, unresolved: true, task: target.name, q: question, error: '看板任务不能被询问' }
+  if (notes.isNotesVaultTask(target)) return { ok: false, unresolved: true, task: target.name, q: question, error: '笔记库不能被询问' }
   const ask = ensureAskSession(S, target)
   const answer = await new Promise((resolve) => {
     let settled = false
@@ -1319,6 +1510,12 @@ async function runBuiltin({ runId, task, session, agent, model, changes: ch, env
   const sys = await buildSystem(S, task, session)
   // 看板卡片任务不询问：没人坐等回答，问题只会卡住。看板任务把待确认的问题作为结论输出，卡片转待审核
   const canAsk = depth < ASK_MAX_DEPTH && (task.scope || 'long') !== 'board'
+  const isVault = notes.isNotesVaultTask(task)
+  // llmwiki 检索只读、对看板安全，所有任务（含看板）都可查询；笔记库自身任意层级可查
+  const canWiki = isVault || depth < ASK_MAX_DEPTH
+  // 只有笔记智能体（笔记库）能决定并落盘笔记；其他任务只能「建议」（见 canSuggest）
+  const canNote = isVault
+  const canSuggest = !isVault && depth < ASK_MAX_DEPTH
   // 易变的看板/工作区变更/跨任务清单拼到最后一条用户消息，system 保持稳定以命中前缀缓存
   appendTailToLast(history, [
     buildTurnTail(S, task, ch && ch.text ? ch.text : '', canAsk),
@@ -1355,7 +1552,10 @@ async function runBuiltin({ runId, task, session, agent, model, changes: ch, env
       const left = filter.flush()
       if (left) { acc += left; turnLog.text(left); stream.delta(left) }
       const asks = (canAsk && !state.aborted) ? parseAskMarkers(roundText) : []
-      if (!asks.length || round >= ASK_MAX_ROUNDS) break
+      const wikis = (canWiki && !state.aborted) ? parseWikiMarkers(roundText) : []
+      const noteOps = (canNote && !state.aborted) ? parseNoteMarkers(roundText) : []
+      const suggests = (canSuggest && !state.aborted) ? parseNoteSuggestMarkers(roundText) : []
+      if ((!asks.length && !wikis.length && !noteOps.length && !suggests.length) || round >= ASK_MAX_ROUNDS) break
       const answers = []
       for (const a of asks) {
         if (state.aborted) break
@@ -1370,9 +1570,59 @@ async function runBuiltin({ runId, task, session, agent, model, changes: ch, env
         // 无法解析到真实任务（含协议示例占位符）时不追加、不续轮，避免误触发的空转
         if (!r.unresolved) answers.push({ q: a.q, ok: r.ok, answer: r.answer, error: r.error })
       }
-      if (state.aborted || !answers.length) break
-      history.push({ role: 'assistant', content: stripAskMarkers(roundText) })
-      history.push({ role: 'user', content: formatAskAnswers(answers) })
+      const wikiResults = []
+      for (const w of wikis) {
+        if (state.aborted) break
+        const stepId = 'wiki-' + round + '-' + Math.random().toString(36).slice(2, 6)
+        const stepName = '检索笔记：' + (w.q || '')
+        turnLog.step({ id: stepId, name: stepName, status: 'running' })
+        post2({ type: 'step', step: { id: stepId, name: stepName, status: 'running' } })
+        let res = { q: w.q, results: [] }
+        try { res = await notes.wikiQuery(w.q) } catch {}
+        const hits = (res.results || []).map((n) => n.name).join('、')
+        const status = (res.results && res.results.length) ? 'done' : 'error'
+        turnLog.step({ id: stepId, name: stepName, detail: hits, status })
+        post2({ type: 'step', step: { id: stepId, name: stepName, detail: hits, status } })
+        wikiResults.push(res)
+      }
+      const noteResults = []
+      for (const n of noteOps) {
+        if (state.aborted) break
+        const stepId = 'note-' + round + '-' + Math.random().toString(36).slice(2, 6)
+        const stepName = '记录笔记：' + (n.title || '?')
+        turnLog.step({ id: stepId, name: stepName, status: 'running' })
+        post2({ type: 'step', step: { id: stepId, name: stepName, status: 'running' } })
+        let r = { ok: false }
+        try { r = notes.applyNoteOp({ ...n, fromName: task.name, fromTaskId: task.id }) } catch (e) { r = { ok: false, error: e.message } }
+        const status = r.ok === false ? 'error' : 'done'
+        const detail = r.ok === false ? (r.error || '') : (NOTE_OP_LABEL[r.action] || '') + '《' + r.name + '》'
+        turnLog.step({ id: stepId, name: stepName, detail, status })
+        post2({ type: 'step', step: { id: stepId, name: stepName, detail, status } })
+        noteResults.push(r)
+      }
+      const suggestResults = []
+      for (const g of suggests) {
+        if (state.aborted) break
+        const stepId = 'nsug-' + round + '-' + Math.random().toString(36).slice(2, 6)
+        const stepName = '建议笔记：' + (g.title || '?')
+        turnLog.step({ id: stepId, name: stepName, status: 'running' })
+        post2({ type: 'step', step: { id: stepId, name: stepName, status: 'running' } })
+        let r = { ok: false }
+        try { r = await suggestNote({ fromTaskId: task.id, title: g.title, content: g.content, depth: depth + 1 }) } catch (e) { r = { ok: false, title: g.title, error: e.message } }
+        const status = r.ok === false ? 'error' : 'done'
+        const detail = r.ok === false ? (r.error || '') : '笔记智能体已处理'
+        turnLog.step({ id: stepId, name: stepName, detail, status })
+        post2({ type: 'step', step: { id: stepId, name: stepName, detail, status } })
+        suggestResults.push(r)
+      }
+      if (state.aborted) break
+      const askText = answers.length ? formatAskAnswers(answers) : ''
+      const wikiText = formatWikiResults(wikiResults)
+      const noteText = formatNoteResults(noteResults)
+      const suggestText = formatNoteSuggestResults(suggestResults)
+      if (!askText && !wikiText && !noteText && !suggestText) break
+      history.push({ role: 'assistant', content: stripProtoMarkers(roundText) })
+      history.push({ role: 'user', content: [askText, wikiText, noteText, suggestText].filter(Boolean).join('\n\n') })
     }
     const fin = turnLog.finish()
     const inputTok = usage.input || estimateInputTokens(sys, history)
@@ -1416,10 +1666,26 @@ async function runBuiltin({ runId, task, session, agent, model, changes: ch, env
   }
 }
 
+// 判断一条 CLI 输出是否为「会话上下文超出模型网关上限」的错误（如内部 MaaS 网关拒绝超大请求体）。
+// 命中后 runCli 会自动压缩上下文并重试一次。
+function isContextOverflow(agent, content) {
+  const t = String(content || '')
+  if (!t) return false
+  if (/context_length_exceeded|maximum context length|this model'?s maximum context|prompt is too long/i.test(t)) return true
+  if (!/API Error:\s*400/i.test(t)) return false
+  return /(internal MaaS component|invalid_request|请求不合法|request body|request format|maximum context|context length|too many tokens|token limit)/i.test(t)
+}
+
 // CLI 把模型/鉴权错误当普通输出（退出码仍为 0）时，转成明确的错误提示
 const CLI_FAIL_RE = /Error:\s*(This model is not available in your country|身份验证失败)|Not logged in|Please run \/login/i
+const CLI_OVERFLOW_RE = /API Error:\s*400[\s\S]*?(internal MaaS component|invalid_request|请求不合法|request body|request format)/i
 function cliFailureHint(agent, content, model) {
-  if (!content || !CLI_FAIL_RE.test(content)) return ''
+  if (!content) return ''
+  // 自动压缩后仍被网关以 400 拒绝：给出明确指引，避免把错误串当正常回复
+  if (CLI_OVERFLOW_RE.test(content)) {
+    return `${agent.name} 的请求被模型网关拒绝：会话上下文可能仍超出上限。已尝试自动压缩上下文；若仍失败，请新建会话后再试。`
+  }
+  if (!CLI_FAIL_RE.test(content)) return ''
   const m = model ? `模型「${model}」` : '默认模型'
   if (/Not logged in|Please run \/login/i.test(content)) {
     return `${agent.name} 未获得登录态：请确认「模型」页选中的 provider 网关支持 Anthropic 协议（POST /v1/messages），或先在该环境登录执行体。`
@@ -1430,12 +1696,72 @@ function cliFailureHint(agent, content, model) {
   return `${agent.name} 的${m}在当前地区不可用：请在「环境」页为 ${agent.name} 选择其他模型。`
 }
 
-async function runCli({ runId, task, session, agent, changes: ch, prompt, env, turnStartP, attachments, depth = 0 }) {
+// 中止回合的「续接便笺」：把已执行的操作与已改动文件压缩成一段文本，
+// 仅供下一轮（尤其续接 CLI 会话、构建历史会跳过被中止回合时）注入提示词，
+// 让停止后再发请求时知道上一轮做过什么、改过哪些文件，避免一无所知或重复已完成部分。
+// 注意：这段文本不写进可见的对话消息，只存 session meta 的 abortNote。
+function abortResumeNote(steps, files) {
+  const ops = (steps || [])
+    .filter((s) => s && s.name && s.name !== '步骤' && !/^(询问任务|检索笔记|记录笔记|建议笔记)/.test(s.name))
+    .slice(-24)
+    .map((s) => '- ' + s.name + (s.detail ? '：' + s.detail : ''))
+  const fl = (files || []).slice(0, 80).map((f) => '- ' + (f.status || 'modified') + '：' + f.path)
+  if (!ops.length && !fl.length) return ''
+  const parts = ['【本回合在执行中途被中止，以下是中止前已执行的操作与已改动文件；请据此继续，不要重复已完成的部分】']
+  if (ops.length) parts.push('已执行的操作：\n' + ops.join('\n'))
+  if (fl.length) parts.push('已改动文件（相对任务目录）：\n' + fl.join('\n'))
+  return parts.join('\n')
+}
+
+// 记录一次被中止的 CLI 回合：落盘半截内容 + 续接便笺 + 改动文件卡片。
+// userAborted=true 表示用户手动停止（区别于看门狗/报错），此时才生成续接便笺供下一轮感知。
+async function recordAbortedTurn({ S, task, session, runId, env, turnStartP, steps, partial, agentMeta, think, turnLog, post2, userAborted }) {
+  let files = []
+  // 仅在用户手动停止时统计改动文件（续接便笺 + 卡片）；看门狗/报错保持原有的「只留半截文本」行为
+  if (userAborted) {
+    try {
+      const start = turnStartP ? await turnStartP : null
+      const d = start ? await changes.turnDiff(task, env, start) : null
+      if (d && Array.isArray(d.files)) files = d.files
+    } catch {}
+  }
+  const note = userAborted ? abortResumeNote(steps, files) : ''
+  const marker = userAborted ? '（本条回复在生成过程中被用户中止）' : '（本条回复在生成过程中被中断）'
+  // 可见消息只保留半截回复 + 简短中止标记；命令/文件清单（note）仅供下一轮续接注入，
+  // 不再拼进对话气泡——否则停止后聊天里会刷出一大段已执行命令，观感很乱。
+  const content = (partial ? partial + '\n\n' : '') + marker
+  if (partial || userAborted) {
+    try {
+      const fin = turnLog.finish()
+      const fullMeta = { ...agentMeta, thinking: think, status: 'error', parts: fin.parts, durationMs: fin.durationMs }
+      const cacheMeta = sessionFiles.slimMeta(fullMeta)
+      S.addMessage(task.id, 'assistant', content, { sessionId: session.id, kind: 'text', runId, meta: cacheMeta, fileMeta: fullMeta })
+      appendChatFile(task, 'assistant', partial || '（已中止）', { ...agentMeta, sessionTitle: session.title, aborted: true })
+    } catch {}
+  }
+  // 供下一轮续接时注入（runCli 会在构建提示词时消费并清空）
+  if (note) { try { sessionMetaUpdate(S, session.id, { abortNote: note }) } catch {} }
+  // 改动文件卡片（可见，便于中止后确认这一轮改了什么）
+  if (files.length) {
+    try {
+      const summary = `本次修改 ${files.length} 个文件`
+      const mid = S.addMessage(task.id, 'assistant', summary, { sessionId: session.id, kind: 'diff', runId, meta: { files } })
+      post2({ type: 'diff', messageId: mid, summary, files })
+    } catch {}
+  }
+  return { note, files }
+}
+
+async function runCli({ runId, task, session, agent, changes: ch, prompt, env, turnStartP, attachments, depth = 0, retriedOverflow = false }) {
   const S = getStore()
   const stream = makeStream({ taskId: task.id, sessionId: session.id, runId })
   const post2 = stream.emit
   const meta = { ...parseMeta(task.meta), ...parseMeta(session.meta) }
   const canAsk = depth < ASK_MAX_DEPTH && (task.scope || 'long') !== 'board'
+  const isVault = notes.isNotesVaultTask(task)
+  const canWiki = isVault || depth < ASK_MAX_DEPTH
+  const canNote = isVault
+  const canSuggest = !isVault && depth < ASK_MAX_DEPTH
   let selection = { skills: [], mcps: [] }
   try {
     const tenv = env || resolveTaskEnv(S, task)
@@ -1461,6 +1787,7 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   if (sessionPrompt) extraParts.push('【本次会话提示词】\n' + sessionPrompt)
   const keyinfo = await readKeyInfo(task)
   if (keyinfo) extraParts.push('【关键信息】\n' + keyinfo.slice(0, 2000))
+  try { if (parseMeta(session && session.meta).remote !== true) { const nb = notesBlock(task); if (nb) extraParts.push(nb) } } catch {}
   // 执行体有文件工具：让它把重要信息沉淀到 keyinfo.md，任务信息页可直接查看
   const nativeBase = (env && env.unixPath) || resolveTaskEnv(S, task).unixPath || task.path
   extraParts.push(`【关键信息记录】当用户提供或你确认了账号、密码、密钥、API Key、关键人名等重要信息时，用文件工具把要点追加到 ${taskJoin(String(nativeBase).replace(/[\\/]+$/, ''), '.zzwork', 'keyinfo.md')}，每行一条，不要编造。`)
@@ -1512,6 +1839,13 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     const tail = [systemExtra, volatileSuffix].filter(Boolean)
     if (tail.length) finalPrompt += '\n\n---\n' + tail.join('\n\n')
   }
+  // 上一轮被用户中止时留下的「续接便笺」：续接自有 CLI 会话时构建历史会跳过它，
+  // 故显式并进本轮提示词，避免模型不知道上一轮已执行/已改动了什么；消费后即清空。
+  const resumeNote = String(meta.abortNote || '')
+  if (resumeNote) {
+    if (meta['sid:' + agent.id]) finalPrompt += '\n\n---\n' + resumeNote
+    try { sessionMetaUpdate(S, session.id, { abortNote: '' }) } catch {}
+  }
 
   let acc = ''
   let think = ''
@@ -1546,8 +1880,12 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     const filter = makeAskFilter()
     let roundText = ''
     let settled = false
-    const okv = (v) => { if (!settled) { settled = true; resolve(v) } }
-    const fail = (e) => { if (!settled) { settled = true; reject(e instanceof Error ? e : new Error(String(e))) } }
+    // 本轮进行中：运行中插入在本轮 runner 挂载之前到达时先缓冲（pendingInject 不清空，跨轮次保留到挂载时冲刷）
+    const roundEntry = runs.get(runId)
+    if (roundEntry) roundEntry.roundActive = true
+    const settle = () => { const e = runs.get(runId); if (e) { e.inject = null; e.roundActive = false } }
+    const okv = (v) => { if (!settled) { settled = true; settle(); resolve(v) } }
+    const fail = (e) => { if (!settled) { settled = true; settle(); reject(e instanceof Error ? e : new Error(String(e))) } }
     runAgent({
       task, agent, env, prompt: promptText, meta, selection, systemExtra,
       attachments: useAtts ? (attachments || []) : [],
@@ -1583,7 +1921,7 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
         }
         const left = filter.flush()
         if (left) { acc += left; turnLog.text(left); stream.delta(left) }
-        okv({ content: stripAskMarkers((result && result.trim()) ? result : roundText), roundText })
+        okv({ content: stripProtoMarkers((result && result.trim()) ? result : roundText), roundText })
       },
       onError: (err) => fail(err),
       onAsk: ({ requestId, input }) => {
@@ -1593,9 +1931,21 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
       }
     }).then((runner) => {
       const entry = runs.get(runId)
-      if (entry) {
-        entry.kill = () => { try { runner.kill() } catch {} }
-        if (typeof runner.answer === 'function') entry.answer = (requestId, answers) => runner.answer(requestId, answers)
+      if (!entry) { try { runner.kill() } catch {}; return }
+      entry.kill = () => { try { runner.kill() } catch {} }
+      if (typeof runner.answer === 'function') entry.answer = (requestId, answers) => runner.answer(requestId, answers)
+      // 本轮在 runner 挂载前就被用户停止（执行体已在 runAgent 中拉起）：立即杀掉，
+      // 且不冲刷缓冲的插入帧，避免「点了停止却仍继续执行」
+      if (entry.aborted) { try { runner.kill() } catch {}; return }
+      // 运行中插入：把新消息写入仍在运行的执行体进程（有该能力时）
+      if (typeof runner.inject === 'function') {
+        entry.inject = (text, atts) => runner.inject(text, atts)
+        entry.everMounted = true
+        // 冲刷挂起中的插入（本轮 runner 挂载前到达的消息）
+        if (entry.pendingInject && entry.pendingInject.length) {
+          for (const it of entry.pendingInject) { try { runner.inject(it.text, it.atts) } catch {} }
+          entry.pendingInject = []
+        }
       }
     }).catch((e) => fail(e))
   })
@@ -1604,10 +1954,16 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     let nextPrompt = finalPrompt
     let content = ''
     for (let round = 0; ; round++) {
+      // 回合间隙被用户停止：不再拉起新一轮执行体（否则点了停止又会自己跑起来）
+      const gate = runs.get(runId)
+      if (gate && gate.aborted) break
       const r = await runRound(nextPrompt, round === 0)
       content = acc.trim() ? acc : r.content
       const asks = canAsk ? parseAskMarkers(r.roundText) : []
-      if (!asks.length || round >= ASK_MAX_ROUNDS) break
+      const wikis = canWiki ? parseWikiMarkers(r.roundText) : []
+      const noteOps = canNote ? parseNoteMarkers(r.roundText) : []
+      const suggests = canSuggest ? parseNoteSuggestMarkers(r.roundText) : []
+      if ((!asks.length && !wikis.length && !noteOps.length && !suggests.length) || round >= ASK_MAX_ROUNDS) break
       const ans = []
       for (const a of asks) {
         const cur = runs.get(runId)
@@ -1620,8 +1976,85 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
         // 无法解析到真实任务（含协议示例占位符）时不追加、不续轮
         if (!rr.unresolved) ans.push({ q: a.q, ok: rr.ok, answer: rr.answer, error: rr.error })
       }
-      if (!ans.length) break
-      nextPrompt = formatAskAnswers(ans)
+      const wikiResults = []
+      for (const w of wikis) {
+        const cur = runs.get(runId)
+        if (cur && cur.aborted) break
+        const stepId = 'wiki-' + round + '-' + Math.random().toString(36).slice(2, 6)
+        const stepName = '检索笔记：' + (w.q || '')
+        mergeStep({ id: stepId, name: stepName, status: 'running' })
+        let res = { q: w.q, results: [] }
+        try { res = await notes.wikiQuery(w.q) } catch {}
+        const hits = (res.results || []).map((n) => n.name).join('、')
+        const status = (res.results && res.results.length) ? 'done' : 'error'
+        mergeStep({ id: stepId, name: stepName, detail: hits, status })
+        wikiResults.push(res)
+      }
+      const noteResults = []
+      for (const n of noteOps) {
+        const cur = runs.get(runId)
+        if (cur && cur.aborted) break
+        const stepId = 'note-' + round + '-' + Math.random().toString(36).slice(2, 6)
+        const stepName = '记录笔记：' + (n.title || '?')
+        mergeStep({ id: stepId, name: stepName, status: 'running' })
+        let rr = { ok: false }
+        try { rr = notes.applyNoteOp({ ...n, fromName: task.name, fromTaskId: task.id }) } catch (e) { rr = { ok: false, error: e.message } }
+        const status = rr.ok === false ? 'error' : 'done'
+        const detail = rr.ok === false ? (rr.error || '') : (NOTE_OP_LABEL[rr.action] || '') + '《' + rr.name + '》'
+        mergeStep({ id: stepId, name: stepName, detail, status })
+        noteResults.push(rr)
+      }
+      const suggestResults = []
+      for (const g of suggests) {
+        const cur = runs.get(runId)
+        if (cur && cur.aborted) break
+        const stepId = 'nsug-' + round + '-' + Math.random().toString(36).slice(2, 6)
+        const stepName = '建议笔记：' + (g.title || '?')
+        mergeStep({ id: stepId, name: stepName, status: 'running' })
+        let rr = { ok: false }
+        try { rr = await suggestNote({ fromTaskId: task.id, title: g.title, content: g.content, depth: depth + 1 }) } catch (e) { rr = { ok: false, title: g.title, error: e.message } }
+        const status = rr.ok === false ? 'error' : 'done'
+        const detail = rr.ok === false ? (rr.error || '') : '笔记智能体已处理'
+        mergeStep({ id: stepId, name: stepName, detail, status })
+        suggestResults.push(rr)
+      }
+      const askText = ans.length ? formatAskAnswers(ans) : ''
+      const wikiText = formatWikiResults(wikiResults)
+      const noteText = formatNoteResults(noteResults)
+      const suggestText = formatNoteSuggestResults(suggestResults)
+      if (!askText && !wikiText && !noteText && !suggestText) break
+      nextPrompt = [askText, wikiText, noteText, suggestText].filter(Boolean).join('\n\n')
+    }
+    // 在回合间隙（跑完一轮、正准备下一轮）被停止：按「已停止」收尾，且不丢弃已生成内容
+    {
+      const e0 = runs.get(runId)
+      if (e0 && e0.aborted) {
+        const partial = acc.trim()
+        try {
+          await recordAbortedTurn({ S, task, session, runId, env, turnStartP, steps, partial, agentMeta, think, turnLog, post2, userAborted: true })
+        } catch {}
+        post2({ type: 'done', content: partial || '(已停止)' })
+        finishRun(runId, 'stopped', partial)
+        return
+      }
+    }
+    // 上下文超出模型网关上限（如内部 MaaS 网关拒绝超大请求体）：自动压缩上下文并重试本轮一次。
+    // CLI 用 sid 续接自带会话，压缩 = 刷新会话摘要 + 丢弃 sid + 以「摘要＋最近对话」重建新会话。
+    const turnText = acc.trim() ? acc : content
+    const sidKey = 'sid:' + agent.id
+    if (!retriedOverflow && meta[sidKey] && isContextOverflow(agent, turnText)) {
+      try { stream.flush() } catch {}
+      post2({ type: 'reset' })
+      const aux = auxStart(task.id, session.id, '上下文压缩')
+      let refreshed = session.summary || ''
+      try {
+        const sres = await summarizeSession(task.id, session.id)
+        if (sres && sres.summary) refreshed = sres.summary
+        aux.done('上下文超出模型网关上限，已自动压缩会话并重试本轮', refreshed)
+      } catch (e) { aux.error(e && e.message) }
+      try { sessionMetaUpdate(S, session.id, { [sidKey]: '' }) } catch {}
+      const freshSession = S.getSession(session.id) || session
+      return runCli({ runId, task, session: freshSession, agent, changes: ch, prompt, env, turnStartP, attachments, depth, retriedOverflow: true })
     }
     const fin = turnLog.finish()
     const failHint = cliFailureHint(agent, content, cli && cli.model)
@@ -1665,9 +2098,18 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     scheduleAfterTurn(task.id, session.id)
     scheduleTurnDiff({ task, session, runId, env, turnStartP })
   } catch (e) {
-    post2({ type: 'done', error: e.message })
-    try { S.updateRun(runId, { error: e.message, finished_at: new Date().toISOString() }) } catch {}
-    finishRun(runId, 'error', '')
+    const reason = (e && e.message) || '本轮执行中断'
+    const partial = acc.trim()
+    // 中断（看门狗自动中止 / 手动停止 / 报错）前已生成的内容不丢弃：
+    // 落库并标注中断原因；手动停止时额外沉淀「已执行操作 + 已改动文件」，
+    // 让下一轮续接时知道上一轮做过什么（而不是整轮凭空消失或一问三不知）。
+    const userAborted = !!(runs.get(runId) && runs.get(runId).aborted)
+    try {
+      await recordAbortedTurn({ S, task, session, runId, env, turnStartP, steps, partial, agentMeta, think, turnLog, post2, userAborted })
+    } catch {}
+    post2({ type: 'done', error: reason })
+    try { S.updateRun(runId, { error: reason, finished_at: new Date().toISOString() }) } catch {}
+    finishRun(runId, 'error', partial)
   }
 }
 
@@ -1675,6 +2117,9 @@ function stop(runId) {
   const entry = runs.get(runId)
   if (entry) {
     entry.aborted = true
+    // 已中止：立即断开插入通道，且丢弃尚未冲刷的缓冲帧，避免停止后又被写入执行体、继续跑
+    entry.inject = null
+    entry.pendingInject = []
     try { entry.kill && entry.kill() } catch {}
     for (const child of entry.childRunIds) {
       try { stop(child) } catch {}
@@ -2148,6 +2593,7 @@ async function orchestrate(p) {
 module.exports = {
   init,
   send,
+  inject,
   stop,
   summarizeSession,
   refreshBrief,
@@ -2167,6 +2613,7 @@ module.exports = {
     getWin = winGetter
     ipcMain.handle('zz:chat:init', (_e, p) => init(p.taskId, p.sessionId))
     ipcMain.handle('zz:chat:send', (_e, p) => send(p))
+    ipcMain.handle('zz:chat:inject', (_e, p) => inject(p))
     ipcMain.handle('zz:chat:stop', (_e, p) => stop(p.runId))
     ipcMain.handle('zz:chat:answer', (_e, p) => {
       const entry = runs.get(p.runId)

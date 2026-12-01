@@ -1,6 +1,6 @@
 // 短期任务看板：卡片复用 tasks(scope='board')，进行中卡片内嵌 AI 会话
 import { invoke, store, env as envApi, chat as chatApi, onChatEvent, fsapi } from '../lib/api.js'
-import { state, emit } from '../lib/state.js'
+import { state, emit, modelsForAgent } from '../lib/state.js'
 import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 import { reloadBoard } from '../lib/data.js'
 import { renderMarkdown, openImageZoom, bindMarkdownClicks } from '../components/markdown.js'
@@ -133,7 +133,8 @@ async function renderSide() {
   if (!el) return
   let cfg = { model_id: '', agent_id: '', skillExclude: [], mcpExclude: [] }
   try { cfg = await boardInvoke('config') } catch {}
-  const dflt = state.models.find((m) => m.is_default) || state.models[0] || null
+  const allowedModels = modelsForAgent(cfg.agent_id)
+  const dflt = allowedModels.find((m) => m.is_default) || allowedModels[0] || null
   const allAgents = state.agents.length ? state.agents : [{ id: 'builtin', name: '内置模型聊天', kind: 'builtin' }]
   const okIds = await localAvailableAgentIds()
   const availAgents = okIds ? allAgents.filter((a) => a.kind === 'external' || okIds.has(a.id)) : allAgents
@@ -155,7 +156,7 @@ async function renderSide() {
     <label class="bsc-k">模型（内置聊天）</label>
     <select class="sel2" id="boardModelSel">
       <option value="" ${cfg.model_id ? '' : 'selected'}>（默认：${dflt ? esc(dflt.name) : '未配置'}）</option>
-      ${modelGroupsHtml(cfg.model_id)}
+      ${modelGroupsHtml(cfg.agent_id, cfg.model_id)}
     </select>
     <label class="bsc-k">执行体</label>
     <select class="sel2" id="boardAgentSel">
@@ -179,7 +180,7 @@ async function renderSide() {
     try { await boardInvoke('saveConfig', next); toast('看板配置已保存') } catch (e) { toast('保存失败：' + e.message, 'err') }
   }
   $('#boardModelSel').addEventListener('change', save)
-  $('#boardAgentSel').addEventListener('change', save)
+  $('#boardAgentSel').addEventListener('change', async () => { await save(); renderSide() })
   el.querySelectorAll('#boardSkillToggles input, #boardMcpToggles input').forEach((i) => i.addEventListener('change', () => {
     const chip = i.closest('.chkchip')
     if (chip) chip.classList.toggle('off', !i.checked)
@@ -187,17 +188,26 @@ async function renderSide() {
   }))
 }
 
-function modelGroupsHtml(selectedId) {
+function modelGroupsHtml(agentId, selectedId) {
+  const allowed = modelsForAgent(agentId)
   const groups = []
   const used = new Set()
   for (const p of state.providers) {
-    const ms = state.models.filter((m) => m.provider_id === p.id)
+    const ms = allowed.filter((m) => m.provider_id === p.id)
     if (!ms.length) continue
     ms.forEach((m) => used.add(m.id))
     groups.push(`<optgroup label="${esc(p.name)}">${ms.map((m) => `<option value="${esc(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</optgroup>`)
   }
-  const rest = state.models.filter((m) => !used.has(m.id))
+  const rest = allowed.filter((m) => !used.has(m.id))
   if (rest.length) groups.push(`<optgroup label="未分组">${rest.map((m) => `<option value="${esc(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</optgroup>`)
+  // 当前模型不属于该执行体的协议类型：仍保留可见，提示用户换选
+  if (selectedId && !allowed.some((m) => m.id === selectedId)) {
+    const cur = state.models.find((m) => m.id === selectedId)
+    if (cur) {
+      const p = state.providers.find((x) => x.id === cur.provider_id)
+      groups.push(`<optgroup label="${esc(p ? p.name : '当前模型')}（与执行体不匹配）"><option value="${esc(cur.id)}" selected>${esc(cur.name)}</option></optgroup>`)
+    }
+  }
   return groups.join('')
 }
 

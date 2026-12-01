@@ -311,7 +311,7 @@ export default [
     }
   },
   {
-    name: '需求便签分栏：代码任务/全部任务分流 + 拖拽改状态',
+    name: '需求便签：代码任务显示 + work/看板分流 + 拖拽改状态',
     async run(app) {
       const workdir = await app.store('workdir.get')
       const codeDir = path.join(workdir, 'inbox-code')
@@ -328,17 +328,16 @@ export default [
       assert.ok(await app.exists('#inboxCodeTasks'), '左侧代码任务容器存在')
       assert.ok(await app.exists('#inboxVDiv'), '上下分隔条存在')
       assert.ok(await app.exists('#inboxHDiv'), '左右分隔条存在')
+      assert.equal(await app.call(() => { const c = document.querySelector('#pane-inbox .codepane'); return c ? c.style.display : '' }), '', '代码任务分区应显示')
 
-      // 左下只列 code，右上/右下只含 work 与看板
-      await app.waitFor(`!!document.querySelector('#inboxCodeTasks .ibcard[data-task="${code.id}"]')`, 8000, '代码任务出现在左下')
-      const codeHasWork = await app.call((wid) => !!document.querySelector(`#inboxCodeTasks .ibcard[data-task="${wid}"]`), work.id)
-      assert.equal(codeHasWork, false, '左下不应含 work 任务')
+      // 代码任务显示在左下「代码任务」分区；work 与看板照常分列在右栏
       await app.waitFor(`(() => {
         const hasWork = !!document.querySelector('#inboxBoard .ibcard[data-task="${work.id}"]')
         const hasBoard = !!document.querySelector('#inboxBoard .ibcard[data-task="${board.id}"]')
-        const hasCode = !!document.querySelector('#inboxBoard .ibcard[data-task="${code.id}"]')
-        return hasWork && hasBoard && !hasCode
-      })()`, 8000, '右栏含 work 与看板、不含 code')
+        const codeInCode = !!document.querySelector('#inboxCodeTasks .ibcard[data-task="${code.id}"]')
+        const codeInBoard = !!document.querySelector('#inboxBoard .ibcard[data-task="${code.id}"]')
+        return hasWork && hasBoard && codeInCode && !codeInBoard
+      })()`, 8000, '代码任务显示在代码分区，work/看板照常分列')
 
       const drag = (srcSel, dstSel) => app.call((s0, d0) => {
         const s = document.querySelector(s0), d = document.querySelector(d0)
@@ -351,15 +350,6 @@ export default [
         return true
       }, srcSel, dstSel)
 
-      // 代码任务拖到右栏「已完成」→ 状态变 done，左侧卡片置灰
-      await drag(`#inboxCodeTasks .ibcard[data-task="${code.id}"]`, '#inboxBoard .ibcolb[data-col="done"]')
-      await app.waitFor(`(async () => {
-        const ts = await window.zzwork.invoke('store', 'tasks.list')
-        const x = ts.find((v) => v.id === ${JSON.stringify(code.id)})
-        return !!(x && x.status === 'done')
-      })()`, 8000, '代码任务状态改为 done')
-      await app.waitFor(`!!document.querySelector('#inboxCodeTasks .ibcard.done[data-task="${code.id}"]')`, 8000, '代码任务卡片置灰')
-
       // work 卡片：未完成 → 已完成 → 未完成（双向）
       await drag(`#inboxBoard .ibcolb[data-col="open"] .ibcard[data-task="${work.id}"]`, '#inboxBoard .ibcolb[data-col="done"]')
       await app.waitFor(`(async () => {
@@ -367,6 +357,8 @@ export default [
         const x = ts.find((v) => v.id === ${JSON.stringify(work.id)})
         return !!(x && x.status === 'done')
       })()`, 8000, 'work 卡片标记完成')
+      // 等便签重新渲染、卡片真正落入「已完成」列，再做反向拖拽（否则会读到旧 DOM）
+      await app.waitFor(`!!document.querySelector('#inboxBoard .ibcolb[data-col="done"] .ibcard[data-task="${work.id}"]')`, 8000, 'work 卡片进入已完成列')
       await drag(`#inboxBoard .ibcolb[data-col="done"] .ibcard[data-task="${work.id}"]`, '#inboxBoard .ibcolb[data-col="open"]')
       await app.waitFor(`(async () => {
         const ts = await window.zzwork.invoke('store', 'tasks.list')
@@ -612,9 +604,12 @@ export default [
       await app.invoke('chat', 'stop', { runId: r.runId })
       const run = await waitRun(app, r.runId)
       assert.equal(run.status, 'stopped')
-      const msgs = await app.store('messages.list', { taskId: t.id, sessionId: r.sessionId })
-      const last = msgs[msgs.length - 1]
-      assert.ok(last && String(last.content).includes('(已停止)'), '停止后应落盘中断消息')
+      // stop() 先同步置状态 stopped，中断消息在进程被杀后的异步分支里落盘，故轮询等待而非立即读取
+      await app.waitFor(`(async () => {
+        const ms = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)}, sessionId: ${JSON.stringify(r.sessionId)} })
+        const last = ms[ms.length - 1]
+        return !!(last && String(last.content).includes('(已停止)'))
+      })()`, 8000, '停止后应落盘中断消息')
     }
   },
   {

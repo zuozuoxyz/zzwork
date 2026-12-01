@@ -77,6 +77,15 @@ async function readFile(envId, target) {
   return Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf)
 }
 
+// 二进制读取（HTML 预览等相对资源）：返回原始 Buffer，不做 utf8 转换
+async function readBuffer(envId, target, limit = 50 * 1024 * 1024) {
+  const st = await stat(envId, target)
+  if (st.dir) throw new Error('目标是目录，无法作为文件读取')
+  if (st.size > limit) throw new Error('文件超过限制，已取消读取')
+  const buf = await call(envId, (s) => op(s, 'readFile', target))
+  return Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
+}
+
 async function writeFile(envId, target, content) {
   const dir = target.replace(/\/[^/]*$/, '') || '/'
   await call(envId, async (s) => { await ensureDir(s, dir); return op(s, 'writeFile', target, String(content == null ? '' : content)) })
@@ -135,4 +144,4 @@ async function appendText(envId, target, text) {
   return true
 }
 
-module.exports = { readDir, readFile, writeFile, writeBase64, appendText, stat, mkdir, rename, remove, exists, kindError, joinRemote }
+module.exports = { readDir, readFile, readBuffer, writeFile, writeBase64, appendText, stat, mkdir, rename, remove, exists, kindError, joinRemote }

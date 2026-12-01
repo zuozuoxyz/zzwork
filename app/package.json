@@ -1,6 +1,6 @@
 {
   "name": "zzwork",
-  "version": "0.6.7",
+  "version": "0.7.0",
   "private": true,
   "description": "zzwork：任务工作台（Electron 独立应用）",
   "author": "zzwork <zzwork@users.noreply.github.com>",
@@ -22,8 +22,10 @@
   },
   "dependencies": {
     "better-sqlite3": "12.11.1",
+    "fflate": "^0.8.3",
     "node-pty": "^1.1.0",
     "ssh2": "^1.17.0",
+    "unpdf": "^2.2.3",
     "uuid": "^10.0.0"
   },
   "devDependencies": {

@@ -59,6 +59,7 @@
         <button class="abi" data-view="skills" title="Skills"><i data-lucide="wand-sparkles" style="width:20px;height:20px"></i></button>
         <button class="abi" data-view="mcp" title="MCP"><i data-lucide="plug" style="width:20px;height:20px"></i></button>
         <button class="abi" data-view="models" title="模型"><i data-lucide="cpu" style="width:20px;height:20px"></i></button>
+        <button class="abi" data-view="notes" title="笔记"><i data-lucide="notebook" style="width:20px;height:20px"></i></button>
         <div class="absep"></div>
         <div class="sp"></div>
         <button class="abi" id="abSet" title="设置"><i data-lucide="settings" style="width:19px;height:19px"></i></button>
@@ -119,6 +120,21 @@
             <button class="ib" id="addModelBtn" title="添加模型"><i data-lucide="plus" style="width:14px;height:14px"></i></button>
           </div>
           <div class="pbody" id="modelsBody"></div>
+        </div>
+
+        <div class="panel" id="panel-notes">
+          <div class="phead"><span class="t">笔记</span>
+            <button class="ib" id="notesNewBookBtn" title="新建笔记本"><i data-lucide="folder-plus" style="width:14px;height:14px"></i></button>
+            <button class="ib" id="notesNewBtn" title="新建笔记"><i data-lucide="square-plus" style="width:14px;height:14px"></i></button>
+            <button class="ib" id="notesImportBtn" title="导入文件到笔记库"><i data-lucide="file-up" style="width:14px;height:14px"></i></button>
+            <button class="ib" id="notesExpandAllBtn" title="展开全部笔记本"><i data-lucide="unfold-vertical" style="width:13px;height:13px"></i></button>
+            <button class="ib" id="notesCollapseAllBtn" title="收起全部笔记本"><i data-lucide="fold-vertical" style="width:13px;height:13px"></i></button>
+            <button class="ib" id="notesRefreshBtn" title="刷新"><i data-lucide="rotate-cw" style="width:13px;height:13px"></i></button>
+          </div>
+          <div class="notes-search"><i data-lucide="search" style="width:12px;height:12px"></i><input id="notesSearch" placeholder="搜索笔记" autocomplete="off" spellcheck="false"></div>
+          <div class="pbody" id="notesList"></div>
+          <div class="notes-split" id="notesTrashSplit" hidden title="拖动调整回收站高度"></div>
+          <div class="ntrash" id="notesTrash"></div>
         </div>
 
         <div class="panel" id="panel-settings">
@@ -183,6 +199,7 @@
                 <div class="sel" id="sessionLabel">当前任务</div>
                 <span style="margin-left:auto;color:var(--faint)">自动保存</span>
               </div>
+              <div id="sesPromptBlock">
               <div class="lab2">提示词</div>
               <div class="sesprompt">
                 <div class="sesprompt-row">
@@ -190,10 +207,13 @@
                   <button class="btn sm pri sespsend" id="sessionPromptSend" title="发送到 AI 对话">发送</button>
                 </div>
               </div>
+              </div>
               <div class="lab2">对话记录 · 仅显示你发送的内容，点击查看过程与结果</div>
               <div class="seshist" id="sessionHistory"></div>
+              <div id="sesChangesBlock">
               <div class="lab2">改动 · 随消息一起发送</div>
               <div id="sessionChanges"></div>
+              </div>
             </div>
             <div class="sesdivider" id="sesDivider" title="拖动调整宽度"></div>
             <div class="sescvs">
@@ -237,6 +257,35 @@
         <div class="pane" id="pane-card">
           <div class="cardwrap">
             <div class="cardchat" id="cardChat"></div>
+          </div>
+        </div>
+
+        <div class="pane" id="pane-note">
+          <div class="notewrap">
+            <div class="notehead">
+              <i data-lucide="notebook" style="width:14px;height:14px"></i>
+              <span class="t" id="noteTitle">笔记</span>
+              <span class="note-saved" id="noteSaved">已保存</span>
+              <span class="sp"></span>
+              <div class="note-book" id="noteBookBtn" title="移动到笔记本"><i data-lucide="folder" style="width:13px;height:13px"></i><span id="noteBookName">根目录</span></div>
+              <div class="notetools" id="noteTools">
+                <button class="ntb" data-cmd="h1" title="大标题"><i data-lucide="heading-1"></i></button>
+                <button class="ntb" data-cmd="h2" title="小标题"><i data-lucide="heading-2"></i></button>
+                <span class="ntb-sep"></span>
+                <button class="ntb" data-cmd="bold" title="加粗 (Ctrl+B)"><i data-lucide="bold"></i></button>
+                <button class="ntb" data-cmd="italic" title="斜体 (Ctrl+I)"><i data-lucide="italic"></i></button>
+                <button class="ntb" data-cmd="strike" title="删除线"><i data-lucide="strikethrough"></i></button>
+                <span class="ntb-sep"></span>
+                <button class="ntb" data-cmd="ul" title="项目符号"><i data-lucide="list"></i></button>
+                <button class="ntb" data-cmd="ol" title="编号列表"><i data-lucide="list-ordered"></i></button>
+                <button class="ntb" data-cmd="quote" title="引用"><i data-lucide="quote"></i></button>
+                <button class="ntb" data-cmd="code" title="代码块"><i data-lucide="code"></i></button>
+                <button class="ntb" data-cmd="link" title="链接"><i data-lucide="link"></i></button>
+              </div>
+            </div>
+            <div class="notebody">
+              <div class="note-page md" id="noteEditor" contenteditable="true" spellcheck="false" data-ph="开始写笔记…"></div>
+            </div>
           </div>
         </div>
 

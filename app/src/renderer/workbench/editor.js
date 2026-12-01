@@ -15,7 +15,13 @@ const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 's
 const HTML_EXT = new Set(['html', 'htm'])
 const MD_EXT = new Set(['md', 'markdown'])
 const JSON_EXT = new Set(['json'])
+const PDF_EXT = new Set(['pdf'])
+const OFFICE_EXT = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'])
+const LEGACY_EXT = new Set(['doc', 'xls', 'ppt'])
+const SOURCE_TOGGLE_KINDS = new Set(['html', 'md', 'json'])
 const WIN_PATH_RE = /^[a-zA-Z]:[\\/]/
+const WSL_PATH_RE = /^[\\/]{2}wsl/i
+const SSH_PATH_RE = /^ssh:\/\//i
 const previewFailed = new Set()   // 读取失败的图片退回源码，避免每次激活都重试
 const viewMode = new Map()        // path -> 'preview' | 'source'（用户手动切换后覆盖默认）
 
@@ -46,14 +52,18 @@ function extOf(name) {
   return s.includes('.') ? s.split('.').pop().toLowerCase() : ''
 }
 
-// 返回可渲染类型：image / html / md / json / ''（不可渲染）
+// 返回可渲染类型：image / html / md / json / pdf / office / legacy / ''（不可渲染）
 function viewKind(path, name) {
   const p = String(path)
   if (previewFailed.has(p)) return ''
   const ext = extOf(name || p)
-  if (IMAGE_EXT.has(ext) && !/^ssh:\/\//i.test(p)) return 'image'
-  // HTML 预览只支持本地盘路径（WSL/SSH 无法解析相对资源），且必须落在任务目录内
-  if (HTML_EXT.has(ext) && WIN_PATH_RE.test(p) && isUnder(currentTaskPath(), p)) return 'html'
+  if (IMAGE_EXT.has(ext) && !SSH_PATH_RE.test(p)) return 'image'
+  // HTML/PDF 用 iframe 走 zzwork-file 协议：本地盘、WSL(UNC)、SSH 均支持，且必须落在任务目录内
+  const iframeOk = WIN_PATH_RE.test(p) || WSL_PATH_RE.test(p) || SSH_PATH_RE.test(p)
+  if (HTML_EXT.has(ext) && iframeOk && isUnder(currentTaskPath(), p)) return 'html'
+  if (PDF_EXT.has(ext) && iframeOk && isUnder(currentTaskPath(), p)) return 'pdf'
+  if (OFFICE_EXT.has(ext) && WIN_PATH_RE.test(p)) return 'office'
+  if (LEGACY_EXT.has(ext)) return 'legacy'
   if (MD_EXT.has(ext)) return 'md'
   if (JSON_EXT.has(ext)) return 'json'
   return ''
@@ -72,14 +82,23 @@ function currentMode(tab, kind) {
 // 在「预览/格式」与「源码」之间切换，并记住该文件的选择
 function toggleView(tab) {
   const kind = viewKind(tab.path, tab.name)
-  if (!kind || kind === 'image') return
+  if (!SOURCE_TOGGLE_KINDS.has(kind)) return
   viewMode.set(tab.path, currentMode(tab, kind) === 'preview' ? 'source' : 'preview')
   activate(tab.path)
 }
 
-function previewUrl(p) {
-  const norm = String(p).replace(/\\/g, '/')
-  return 'zzwork-file://local/' + norm.split('/').map(encodeURIComponent).join('/')
+export function previewUrl(p) {
+  const raw = String(p)
+  let rel
+  if (SSH_PATH_RE.test(raw)) {
+    // ssh://<envId>/<path> → ssh/<envId>/<path>
+    const m = /^ssh:\/\/([^/]+)(\/.*)$/i.exec(raw)
+    rel = m ? 'ssh/' + m[1] + m[2] : raw
+  } else {
+    // 本地盘 C:/… 保持；WSL UNC \\wsl$\… → wsl$/…
+    rel = raw.replace(/\\/g, '/').replace(/^\/+/, '')
+  }
+  return 'zzwork-file://local/' + rel.split('/').map(encodeURIComponent).join('/')
 }
 
 // 渲染栏右侧的「源码」按钮（预览 → 源码）
@@ -127,6 +146,29 @@ async function openPreview(tab, kind) {
       if (f) f.src = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now()
     })
     bindPvToggle(host, tab)
+  } else if (kind === 'pdf') {
+    const url = previewUrl(tab.path)
+    host.innerHTML = `<div class="pvbar"><span class="nm">${ic('file-type', 11)} ${esc(tab.name)}</span>
+      <button class="btn sm" data-pv="sys">${ic('external-link', 11)} 系统打开</button></div>
+      <iframe class="pvframe" id="pvFrame" src="${esc(url)}"></iframe>`
+    const sys = host.querySelector('[data-pv="sys"]')
+    if (sys) sys.addEventListener('click', () => fsapi('openPath', { path: tab.path }).catch(() => {}))
+  } else if (kind === 'office' || kind === 'legacy') {
+    if (kind === 'legacy') {
+      host.innerHTML = `<div class="pvbar"><span class="nm">${ic('triangle-alert', 11)} ${esc(tab.name)}</span>
+        <button class="btn sm" data-pv="sys">${ic('external-link', 11)} 系统打开</button></div>
+        <div class="docview hint">旧版二进制文档（.${esc(extOf(tab.name))}）无法在应用内渲染，请用系统应用打开。</div>`
+    } else {
+      let extracted = null
+      try { extracted = await fsapi('extractText', { path: tab.path }) } catch {}
+      const text = extracted && extracted.text
+      host.innerHTML = `<div class="pvbar"><span class="nm">${ic('file-text', 11)} ${esc(tab.name)}</span>
+        <span class="pvhint">只读 · 抽取文本预览</span>
+        <button class="btn sm" data-pv="sys">${ic('external-link', 11)} 系统打开</button></div>
+        <pre class="docview">${esc(text || '（未能抽取正文，可点右上角用系统应用打开）')}</pre>`
+    }
+    const sys = host.querySelector('[data-pv="sys"]')
+    if (sys) sys.addEventListener('click', () => fsapi('openPath', { path: tab.path }).catch(() => {}))
   } else if (kind === 'md' || kind === 'json') {
     const text = await readPreviewText(tab)
     if (text == null) { toast('无法打开文件', 'err', 4000); return false }
@@ -165,7 +207,7 @@ function hidePreview() {
 function showSourceBar(tab, kind) {
   const bar = $('#fileBar')
   if (!bar) return
-  if (!kind || kind === 'image') { hideFileBar(); return }
+  if (!SOURCE_TOGGLE_KINDS.has(kind)) { hideFileBar(); return }
   const label = kind === 'json' ? '格式化' : '预览'
   const icon = kind === 'json' ? 'braces' : (kind === 'md' ? 'eye' : 'globe')
   bar.innerHTML = `<button class="btn sm" data-pv="toggle">${ic(icon, 11)} ${label}</button>`
@@ -393,7 +435,7 @@ async function ensureMonaco() {
   return ready
 }
 
-async function loadEntry(path, name, virtual, content, external) {
+async function loadEntry(path, name, virtual, content, external, readOnly) {
   if (models.has(path)) return models.get(path)
   await ensureMonaco()
   let text = ''
@@ -409,9 +451,10 @@ async function loadEntry(path, name, virtual, content, external) {
   const uri = virtual ? monaco.Uri.parse(path) : monaco.Uri.file(path)
   const old = monaco.editor.getModel(uri)
   const model = old || monaco.editor.createModel(text, langOf(name), uri)
-  const entry = { model, saved: text, dirty: false, virtual: !!virtual, readOnly: !!external }
+  const ro = !!(external || readOnly)
+  const entry = { model, saved: text, dirty: false, virtual: !!virtual, readOnly: ro }
   models.set(path, entry)
-  if (!virtual && !external) {
+  if (!virtual && !ro) {
     model.onDidChangeContent(() => {
       const dirty = model.getValue() !== entry.saved
       if (dirty === entry.dirty) return
@@ -439,11 +482,12 @@ export async function openFile(path, name, opts = {}) {
     || state.fileTabs.find((t) => String(t.path).toLowerCase() === String(path).toLowerCase())
   const tabPath = existing ? existing.path : path
   const fname = name || basename(tabPath)
+  const wantReadOnly = !!(opts.external || opts.readOnly)
   if (!existing) {
-    state.fileTabs.push({ path: tabPath, name: fname, dirty: false, external: !!opts.external, readOnly: !!opts.external })
-  } else if (opts.external && !existing.readOnly) {
+    state.fileTabs.push({ path: tabPath, name: fname, dirty: false, external: !!opts.external, readOnly: wantReadOnly })
+  } else if (wantReadOnly && !existing.readOnly) {
     existing.readOnly = true
-    existing.external = true
+    if (opts.external) existing.external = true
   }
   persistMemory(state.taskId)
   if (opts.activate === false) { emit('tabs-changed'); return tabPath }
@@ -478,13 +522,21 @@ export async function activate(path) {
   if (!tab) return
   const kind = tab.virtual ? '' : viewKind(tab.path, tab.name)
   const mode = kind ? currentMode(tab, kind) : 'source'
-  if (kind && mode === 'preview' && await openPreview(tab, kind)) {
-    state.activeFile = path
-    showFilePane()
-    hideFileBar()
-    return
+  if (kind && mode === 'preview') {
+    if (await openPreview(tab, kind)) {
+      state.activeFile = path
+      showFilePane()
+      hideFileBar()
+      return
+    }
+    // 无源码视图的格式预览失败时不再退回 Monaco（避免二进制乱码）
+    if (!SOURCE_TOGGLE_KINDS.has(kind) && kind !== 'image') {
+      state.fileTabs = state.fileTabs.filter((t) => t.path !== path)
+      emit('tabs-changed')
+      return
+    }
   }
-  const entry = await loadEntry(path, tab.name, tab.virtual, tab.content, tab.external)
+  const entry = await loadEntry(path, tab.name, tab.virtual, tab.content, tab.external, tab.readOnly)
   if (!entry) {
     state.fileTabs = state.fileTabs.filter((t) => t.path !== path)
     emit('tabs-changed')

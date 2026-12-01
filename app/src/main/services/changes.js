@@ -647,4 +647,39 @@ async function turnDiff(task, env, start) {
   return null
 }
 
-module.exports = { collect, saveCheckpoint, saveBaseline, checkpoint, parseMeta, snapshotTree, diffSnapshots, captureTurn, turnDiff }
+// 文件树装饰用：返回任务目录（root）相对工作区的 git 状态条目。
+// 路径统一转成「root 相对」的正斜杠形式，供渲染层按绝对路径匹配（M/A/U/D/R…）。
+async function repoStatus(task, env, root) {
+  const dir = root || (task && task.path)
+  if (!dir) return { isGit: false, entries: [] }
+  const e = env || resolveEnv(dir, {})
+  try {
+    const git = gitFor(e, dir)
+    const inside = (await git(['rev-parse', '--is-inside-work-tree']) || '').trim()
+    if (inside !== 'true') return { isGit: false, entries: [] }
+    // --show-prefix：当前目录相对仓库根（含尾斜杠；目录即仓库根时为空）
+    const prefix = (await git(['rev-parse', '--show-prefix']) || '').trim()
+    const raw = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'])
+    const entries = []
+    const tokens = String(raw || '').split('\0')
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i]
+      if (!t || t.length < 4) continue
+      const code = t.slice(0, 2).replace(/\s+$/, '')
+      let rel = t.slice(3).replace(/\\/g, '/')
+      if (/[RC]/.test(code)) i++ // 重命名/复制条目：下一个 token 是原路径，跳过
+      if (prefix) {
+        if (!rel.startsWith(prefix)) continue // 不在本任务目录内
+        rel = rel.slice(prefix.length)
+      }
+      if (!rel) continue
+      entries.push({ rel, code })
+      if (entries.length >= 5000) break
+    }
+    return { isGit: true, entries }
+  } catch {
+    return { isGit: false, entries: [] }
+  }
+}
+
+module.exports = { collect, saveCheckpoint, saveBaseline, checkpoint, parseMeta, snapshotTree, diffSnapshots, captureTurn, turnDiff, repoStatus }

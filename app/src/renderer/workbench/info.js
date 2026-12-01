@@ -1,6 +1,6 @@
 // 任务信息 pane
-import { store, fsapi, chat as chatApi, env as envApi, share as shareApi } from '../lib/api.js'
-import { state, activeTask, taskMeta, emit, on } from '../lib/state.js'
+import { store, fsapi, chat as chatApi, env as envApi, share as shareApi, notes as notesApi } from '../lib/api.js'
+import { state, activeTask, taskMeta, emit, on, isNotesVault, modelsForAgent } from '../lib/state.js'
 import { $, esc, ic, refreshIcons, envLabelFromPath, joinPath, debounce, fmtTime } from '../lib/ui.js'
 import { reloadTasks } from '../lib/data.js'
 import { toast } from '../components/toast.js'
@@ -86,6 +86,105 @@ async function ensureDetected(desc, taskId) {
   if (state.taskId === taskId) renderInfo()
 }
 
+// ---------- 笔记库：隐藏会话对笔记的改动（查看 / 确认 / 撤销） ----------
+const CHANGE_OP_LABEL = { create: '新建', append: '追加', overwrite: '覆盖' }
+
+async function renderNoteChanges(task) {
+  const host = document.getElementById('noteChanges')
+  if (!host) return
+  if (!isNotesVault(task || activeTask())) return
+  let list = []
+  try { list = await notesApi('changes') } catch (e) {
+    host.innerHTML = `<div class="hint">读取失败：${esc(e.message)}</div>`
+    return
+  }
+  if (!Array.isArray(list) || !list.length) {
+    host.innerHTML = `<div class="hint">暂无隐藏会话对笔记的改动。</div>`
+    return
+  }
+  host.innerHTML = `<div class="nchbar">
+      <span>共 ${list.length} 条待处理</span><span class="sp"></span>
+      <button class="btn sm" id="noteChangesConfirmAll">${ic('check-check', 11)} 一键全部确认</button>
+    </div>` + list.map(changeRowHtml).join('')
+  refreshIcons()
+  bindNoteChanges(host, list)
+}
+
+function changeRowHtml(c) {
+  const op = CHANGE_OP_LABEL[c.op] || c.op || '改动'
+  const when = fmtTime(new Date(c.at || Date.now()).toISOString())
+  const from = c.fromName ? `来自「${esc(c.fromName)}」` : '隐藏会话'
+  return `<div class="nch" data-id="${esc(c.id)}">
+    <div class="nch-head" data-act="toggle" title="点击查看改动内容">
+      <span class="nch-op">${esc(op)}</span>
+      <span class="nch-title">《${esc(c.name || '')}》</span>
+      <span class="nch-from">${from}</span>
+      <span class="nch-time">${esc(when)}</span>
+      <span class="sp"></span>
+      <button class="btn sm" data-act="undo">撤销</button>
+      <button class="btn sm" data-act="confirm">确认</button>
+    </div>
+    <div class="nch-body" hidden></div>
+  </div>`
+}
+
+function fillChangeBody(card, c) {
+  const body = card.querySelector('.nch-body')
+  if (!body || body.dataset.filled === '1') return
+  body.dataset.filled = '1'
+  const before = esc(String(c.before || '').slice(0, 4000))
+  const after = esc(String(c.after || '').slice(0, 4000))
+  body.innerHTML = `${c.existed ? `<div class="nch-sub">改动前</div><pre class="nch-pre">${before || '（空）'}</pre>` : ''}
+    <div class="nch-sub">${c.existed ? '改动后' : '新增内容'}</div>
+    <pre class="nch-pre">${after || '（空）'}</pre>`
+}
+
+function bindNoteChanges(host, list) {
+  const all = document.getElementById('noteChangesConfirmAll')
+  if (all) all.addEventListener('click', async () => {
+    try {
+      const r = await notesApi('confirmAllChanges')
+      toast(`已确认 ${(r && r.count) || 0} 条改动`)
+      emit('ainotes-changed')
+      await renderNoteChanges(activeTask())
+    } catch (e) { toast('确认失败：' + e.message, 'err') }
+  })
+  host.querySelectorAll('.nch').forEach((card) => {
+    const id = card.getAttribute('data-id')
+    const c = list.find((x) => x.id === id)
+    if (!c) return
+    card.querySelector('[data-act="toggle"]').addEventListener('click', (e) => {
+      if (e.target.closest('button[data-act="undo"],button[data-act="confirm"]')) return
+      const body = card.querySelector('.nch-body')
+      if (!body) return
+      if (body.hidden) { fillChangeBody(card, c); body.hidden = false } else body.hidden = true
+    })
+    card.querySelector('[data-act="confirm"]').addEventListener('click', async (e) => {
+      e.stopPropagation()
+      try {
+        const r = await notesApi('confirmChange', { id })
+        if (r && r.ok === false) { toast(r.error || '确认失败', 'err'); return }
+        emit('ainotes-changed')
+        await renderNoteChanges(activeTask())
+      } catch (err) { toast('确认失败：' + err.message, 'err') }
+    })
+    card.querySelector('[data-act="undo"]').addEventListener('click', async (e) => {
+      e.stopPropagation()
+      try {
+        const r = await notesApi('undoChange', { id })
+        if (r && r.ok === false) { toast(r.error || '撤销失败', 'err'); return }
+        toast('已撤销该改动')
+        emit('ainotes-changed')
+        await renderNoteChanges(activeTask())
+      } catch (err) { toast('撤销失败：' + err.message, 'err') }
+    })
+  })
+}
+
+on('pane-changed', (name) => {
+  if (name === 'info' && isNotesVault(activeTask())) renderNoteChanges(activeTask()).catch(() => {})
+})
+
 export async function renderInfo() {
   const seq = ++renderSeq
   const current = activeTask()
@@ -146,19 +245,26 @@ export async function renderInfo() {
   const agent = curAgent || visibleAgents[0] || {}
   const agentRow = allAgents.find((a) => a.id === agent.id) || agent
   const shareSection = buildShareSection(shareInfo, agentRow)
-  const dflt = state.models.find((m) => m.is_default) || state.models[0] || null
+  const allowedModels = modelsForAgent(agent.id)
+  const dflt = allowedModels.find((m) => m.is_default) || allowedModels[0] || null
   const cur = task.model_id ? state.models.find((m) => m.id === task.model_id) : null
+  const curAllowed = !!cur && allowedModels.some((m) => m.id === cur.id)
   const modelGroups = (() => {
     const groups = []
     const used = new Set()
     for (const p of state.providers) {
-      const ms = state.models.filter((m) => m.provider_id === p.id)
+      const ms = allowedModels.filter((m) => m.provider_id === p.id)
       if (!ms.length) continue
       ms.forEach((m) => used.add(m.id))
       groups.push(`<optgroup label="${esc(p.name)}">${ms.map((m) => `<option value="${esc(m.id)}" ${cur && m.id === cur.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</optgroup>`)
     }
-    const rest = state.models.filter((m) => !used.has(m.id))
+    const rest = allowedModels.filter((m) => !used.has(m.id))
     if (rest.length) groups.push(`<optgroup label="未分组">${rest.map((m) => `<option value="${esc(m.id)}" ${cur && m.id === cur.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</optgroup>`)
+    // 当前模型不属于该执行体的协议类型：仍保留可见，提示用户换选
+    if (cur && !curAllowed) {
+      const p = state.providers.find((x) => x.id === cur.provider_id)
+      groups.push(`<optgroup label="${esc(p ? p.name : '当前模型')}（与执行体不匹配）"><option value="${esc(cur.id)}" selected>${esc(cur.name)}</option></optgroup>`)
+    }
     return groups.join('')
   })()
 
@@ -183,6 +289,49 @@ export async function renderInfo() {
       <textarea class="tb-cmd" data-f="cmd" spellcheck="false" placeholder="要执行的命令，每行一条，例如：npm run dev">${esc(b.cmd || '')}</textarea>
     </div>`).join('')
     : `<div class="hint">还没有批处理。点「新增」填写名称与命令，之后悬停终端「+」即可一键新开终端执行。</div>`
+
+  // 笔记库：任务信息只保留执行体 / 模型 / Skills 配置，其余（分组、类型状态、路径、简介、关键信息、会话、MCP、终端批处理、分享）都不需要
+  if (isNotesVault(task)) {
+    body.innerHTML = `
+      <div class="hd"><h2>${esc(task.name)}</h2></div>
+      <div class="grid">
+        <div class="cell"><div class="k">执行体</div><div class="v">
+          <select class="sel2" id="agentSel">
+            ${visibleAgents.map((a) => `<option value="${esc(a.id)}" ${a.id === agent.id ? 'selected' : ''}>${esc(a.name)}${agentMissing && a.id === task.agent_id ? '（未识别）' : ''}</option>`).join('')}
+          </select>
+        </div></div>
+        <div class="cell"><div class="k">模型（内置聊天）</div><div class="v">
+          <select class="sel2" id="modelSel">
+            <option value="" ${cur ? '' : 'selected'}>（默认：${dflt ? esc(dflt.name) : '未配置'}）</option>
+            ${modelGroups}
+          </select></div></div>
+      </div>
+      <div class="sec">Skills</div>
+      <div class="chklist chips" id="skillToggles">${skillRows}</div>
+      <div class="sec">隐藏会话对笔记的改动</div>
+      <div id="noteChanges" class="nchlist"><div class="hint">加载中…</div></div>`
+    body.dataset.renderId = String(seq)
+    refreshIcons()
+    $('#agentSel').addEventListener('change', async (e) => {
+      await store('tasks.update', { id: task.id, patch: { agent_id: e.target.value } })
+      await reloadTasks()
+      emit('task-updated', task.id)
+    })
+    $('#modelSel').addEventListener('change', async (e) => {
+      await store('tasks.update', { id: task.id, patch: { model_id: e.target.value } })
+      await reloadTasks()
+      emit('task-updated', task.id)
+    })
+    $('#skillToggles').addEventListener('change', async (e) => {
+      const id = e.target.getAttribute('data-skill')
+      if (!id) return
+      await store('taskSkills.setExcluded', { taskId: task.id, skillId: id, excluded: !e.target.checked })
+      await renderInfo()
+    })
+    renderNoteChanges(task).catch(() => {})
+    updateStatus(task, envLabel)
+    return
+  }
 
   body.innerHTML = `
     <div class="hd"><h2>${esc(task.name)}</h2>
@@ -259,15 +408,16 @@ export async function renderInfo() {
     e.preventDefault()
     const sid = row.getAttribute('data-session')
     const session = topSessions.find((s) => s.id === sid) || { id: sid }
-    showContextMenu(e.clientX, e.clientY, [
+    const mainId = (topSessions[0] || {}).id // 首个非 ask 会话即主会话；隐藏会话不在列表
+    const items = [
       { label: '打开会话', icon: 'messages-square', action: () => emit('open-session', { taskId: task.id, sessionId: sid }) },
       { sep: true },
       { label: '重命名会话…', icon: 'pencil-line', action: () => renameSession(session) },
       { label: '生成会话摘要', icon: 'scroll-text', action: () => summarizeSession(task.id, session) },
-      { label: '刷新任务简介', icon: 'book-open', action: () => refreshBrief(task.id) },
-      { sep: true },
-      { label: '删除会话', icon: 'trash-2', danger: true, action: () => deleteSession(session) }
-    ])
+      { label: '刷新任务简介', icon: 'book-open', action: () => refreshBrief(task.id) }
+    ]
+    if (sid !== mainId) items.push({ sep: true }, { label: '删除会话', icon: 'trash-2', danger: true, action: () => deleteSession(session) })
+    showContextMenu(e.clientX, e.clientY, items)
   })
 
   $('#typeSel').addEventListener('change', async (e) => {

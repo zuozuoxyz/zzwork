@@ -1,6 +1,6 @@
 // 会话管理 pane：提示词（可粘贴图片+发送） + 对话记录 + 右栏（功能图 / 画板，分段切换）
 import { store } from '../lib/api.js'
-import { state, on } from '../lib/state.js'
+import { state, on, isArchived, isNotesVault } from '../lib/state.js'
 import { $, esc, ic, refreshIcons, debounce, basename, fmtTok } from '../lib/ui.js'
 import { toast } from '../components/toast.js'
 import { initBoard, renderBoard } from './board.js'
@@ -12,6 +12,7 @@ let taskId = null
 let savePrompt = null
 let panel = 'map'
 let isCode = true
+let archivedTask = false
 // 提示词内联图片附件：id → 附件对象，编辑器里以 <span class="pe-img" data-att=id> 呈现
 const promptAtts = new Map()
 // 右栏（功能图 / 画板）宽度占比，可拖动分隔条调整并持久化
@@ -224,7 +225,7 @@ async function clearPersistedPrompt(id) {
 }
 
 async function sendPrompt() {
-  if (!taskId) return
+  if (!taskId || archivedTask) return
   const { text, attachments } = collectPrompt()
   if (!text && !attachments.length) return
   const sendBtn = $('#sessionPromptSend')
@@ -259,8 +260,11 @@ export async function renderSession(id) {
   taskId = id
   const promptEl = $('#sessionPrompt')
   const sendBtn = $('#sessionPromptSend')
+  const wrap = document.querySelector('.seswrap')
   if (!id) {
     isCode = false
+    archivedTask = false
+    if (wrap) wrap.classList.remove('vault')
     clearPromptEditor()
     promptEl.setAttribute('contenteditable', 'false')
     if (sendBtn) sendBtn.disabled = true
@@ -274,10 +278,21 @@ export async function renderSession(id) {
   }
   let task = state.tasks.find((t) => t.id === id)
   try { const fresh = await store('tasks.get', { id }); if (fresh) task = fresh } catch {}
+  // 笔记库：会话管理只保留各 session 的会话记录（去掉提示词编辑器、改动区、右栏功能图/画板）
+  if (isNotesVault(task)) {
+    if (wrap) wrap.classList.add('vault')
+    isCode = false
+    archivedTask = isArchived(task)
+    $('#sessionLabel').textContent = (task ? task.name : '') + ' · 会话记录'
+    renderSessionHistory(id)
+    return
+  }
+  if (wrap) wrap.classList.remove('vault')
   isCode = !!(task && task.type === 'code')
-  promptEl.setAttribute('contenteditable', 'true')
-  if (sendBtn) sendBtn.disabled = false
-  $('#sessionLabel').textContent = (task ? task.name : '') + ' · 当前会话'
+  archivedTask = isArchived(task)
+  promptEl.setAttribute('contenteditable', archivedTask ? 'false' : 'true')
+  if (sendBtn) sendBtn.disabled = archivedTask
+  $('#sessionLabel').textContent = (task ? task.name : '') + ' · 当前会话' + (archivedTask ? ' · 已归档（只读）' : '')
   clearPromptEditor()
   // 优先从存档还原（含内联图片），无存档则回退纯文本
   try {
@@ -303,9 +318,9 @@ export async function renderSession(id) {
   }
   applyPanel()
   renderChanges()
-  if (isCode) renderFeatureMap(id)
+  if (isCode) renderFeatureMap(id, { readOnly: archivedTask })
   else renderFeatureMap(null)
-  renderBoard(id)
+  renderBoard(id, { readOnly: archivedTask })
   renderSessionHistory(id)
 }
 

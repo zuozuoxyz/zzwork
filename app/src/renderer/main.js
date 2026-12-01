@@ -1,8 +1,8 @@
 // 渲染层入口：启动、数据装载、视图路由
 import { $, $$, refreshIcons } from './lib/ui.js'
-import { store, dialog, env as envApi, fsapi } from './lib/api.js'
-import { state, on, emit, activeTask } from './lib/state.js'
-import { loadBase, reloadSkills, scanAll } from './lib/data.js'
+import { store, dialog, env as envApi, fsapi, notes as notesApi } from './lib/api.js'
+import { state, on, emit, activeTask, isArchived, isNotesVault } from './lib/state.js'
+import { loadBase, reloadSkills, scanAll, reloadTasks } from './lib/data.js'
 import { initProjectsView, renderProjects } from './views/projects.js'
 import { initProjectFiles, renderProjectFiles } from './views/projectFiles.js'
 import { initEnvsView, renderEnvs, renderEnvDetail, loadDetectCache, refreshEnvsStatus } from './views/envs.js'
@@ -12,6 +12,7 @@ import { initModelsView, renderModels, renderModelDetail, renderProviderDetail }
 import { renderSettings } from './views/settings.js'
 import { initInboxView, renderInboxBoard, renderInboxCode, updateInboxBadge } from './views/inbox.js'
 import { renderBoard, initBoardView, mountCardChat } from './views/board.js'
+import { initNotesView, renderNotesPanel, restoreNoteTabs } from './views/notes.js'
 import { renderTabs, showPane } from './workbench/tabs.js'
 import { renderInfo } from './workbench/info.js'
 import { renderSession, initSessionView } from './workbench/session.js'
@@ -32,7 +33,7 @@ function setView(v) {
   $$('.panel').forEach((p) => p.classList.toggle('on', p.id === 'panel-' + v))
 }
 
-const TASK_PANES = new Set(['info', 'session', 'ai', 'file'])
+const TASK_PANES = new Set(['info', 'session', 'ai', 'file', 'note'])
 // 进入看板/设置/详情等整页模式前，记住当前任务工作区 pane，离开时回到它
 function rememberTaskPane() {
   if (TASK_PANES.has(state.pane)) state.lastTaskPane = state.pane
@@ -255,7 +256,10 @@ async function selectTask(id) {
   state.item = null
   state.pane = 'info'
   setView('projects')
-  try { await store('settings.set', { key: 'activeTaskId', value: id }) } catch {}
+  // 笔记库是内部任务：不持久化为下次启动的活动任务
+  if (!isNotesVault(activeTask())) {
+    try { await store('settings.set', { key: 'activeTaskId', value: id }) } catch {}
+  }
   renderProjects()
   await renderProjectFiles()
   await restoreForTask(id)
@@ -263,7 +267,7 @@ async function selectTask(id) {
   renderTabs()
   let autoAi = '1'
   try { autoAi = await store('settings.get', { key: 'ui:autoOpenAi', dflt: '1' }) } catch {}
-  showPane(autoAi === '0' ? 'info' : 'ai')
+  showPane((autoAi === '0' || isArchived(activeTask())) ? 'info' : 'ai')
   syncTerminal()
 }
 
@@ -349,6 +353,22 @@ function openBoard() {
   renderBoard().catch((e) => console.error('[board]', e))
 }
 
+async function openNotes() {
+  abandonCardTabs()
+  rememberTaskPane()
+  let taskId = null
+  try { ({ taskId } = await notesApi('ensureVault')) } catch (e) { console.error('[notes]', e); return }
+  if (!taskId) return
+  if (!state.tasks.some((t) => t.id === taskId)) { try { await reloadTasks() } catch {} }
+  if (state.taskId !== taskId) await selectTask(taskId)
+  setView('notes')
+  await renderNotesPanel().catch(() => {})
+  let tabState = {}
+  try { tabState = JSON.parse(await store('settings.get', { key: 'notes:tabs', dflt: '{}' })) } catch {}
+  await restoreNoteTabs(tabState)
+  renderTabs()
+}
+
 function openSettings() {
   abandonCardTabs()
   rememberTaskPane()
@@ -402,6 +422,7 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       const v = btn.getAttribute('data-view')
       if (v === 'board') { openBoard(); return }
+      if (v === 'notes') { openNotes().catch((e) => console.error('[notes]', e)); return }
       // 已在该类详情页则保留当前选择，不强行跳回默认项
       const stayingOnItem = state.mode === 'item' && state.item && ITEM_VIEW[state.item.kind] === v
       setView(v)
@@ -515,6 +536,7 @@ async function boot() {
     initChatView()
     initInboxView()
     initBoardView()
+    initNotesView()
     initTerminalView()
     initUpdate()
     await initSideSplit()

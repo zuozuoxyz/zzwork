@@ -122,6 +122,7 @@ export async function renderFileTree(container, opts = {}) {
     await moveEntry(root, container)
   })
 
+  await loadGitStatus(container, root, task)
   await rebuild(container, root)
   const nb = container.querySelector('#ftreeBody')
   if (nb && prevScroll) nb.scrollTop = prevScroll
@@ -196,6 +197,17 @@ on('tabs-changed', () => {
 })
 on('pane-changed', markActiveFile)
 
+// 任务改动（对话回合结束 / 存盘）后刷新文件树上的 Git 状态装饰（防抖，避免一轮多次触发时反复读盘）
+let gitRefreshTimer = null
+on('changes-updated', () => {
+  clearTimeout(gitRefreshTimer)
+  gitRefreshTimer = setTimeout(() => {
+    for (const c of document.querySelectorAll('#filesTree, #boardSideFiles')) {
+      if (c.__ftRoot && c.offsetParent) renderFileTree(c, c.__ftOpts).catch(() => {})
+    }
+  }, 400)
+})
+
 async function buildTree(body, host, dirPath, depth, after) {
   let list = []
   try { list = await fsapi('readDir', { path: dirPath }) } catch (e) {
@@ -220,7 +232,16 @@ async function buildTree(body, host, dirPath, depth, after) {
     row.title = it.name
     if (state.activeFile === it.path) row.classList.add('sel')
     const [icon, color] = it.dir ? [(isOpen ? 'folder-open' : 'folder'), '#dcb67a'] : fileIcon(it.name)
-    row.innerHTML = `${'<span class="ind"></span>'.repeat(depth)}${it.dir ? CHEV : '<span class="chev"></span>'}<span class="fi" style="color:${color}">${ic(icon, 13)}</span><span class="nm">${esc(it.name)}</span>`
+    // Git 状态装饰：文件显示状态字母（M/A/D/U/R…）并按状态着色；含改动的目录显示小圆点
+    const g = host.__git
+    const np = normSlash(it.path)
+    const fileG = !it.dir && g ? g.files.get(np) : null
+    const dirHas = it.dir && g ? g.dirs.has(np) : false
+    const nameStyle = fileG ? ` style="color:${fileG.color}"` : ''
+    const badge = fileG
+      ? `<span class="gitst" title="${fileG.title}" style="color:${fileG.color}">${fileG.letter}</span>`
+      : (dirHas ? `<span class="gitdot" title="含改动"></span>` : '')
+    row.innerHTML = `${'<span class="ind"></span>'.repeat(depth)}${it.dir ? CHEV : '<span class="chev"></span>'}<span class="fi" style="color:${color}">${ic(icon, 13)}</span><span class="nm"${nameStyle}>${esc(it.name)}</span>${badge}`
     if (last) last.insertAdjacentElement('afterend', row)
     else body.appendChild(row)
     last = row
@@ -321,6 +342,43 @@ function fileIcon(name) {
   if (['zip', 'tar', 'gz', '7z', 'rar'].includes(ext)) return ['file-archive', '#dad8d8']
   if (ext === 'pdf') return ['file-text', '#e37933']
   return ['file', 'inherit']
+}
+
+// git 状态码 → 字母/颜色/说明（对齐 VS Code：修改黄、新增/未跟踪绿、删除红、重命名蓝）
+function statusInfo(code) {
+  const c = String(code || '')
+  if (c.includes('?')) return { letter: 'U', color: '#73c991', title: '未跟踪' }
+  if (/^(UU|AA|DD|AU|UA|DU|UD)/.test(c)) return { letter: '!', color: '#e2c08d', title: '存在冲突' }
+  if (c.includes('R')) return { letter: 'R', color: '#4fc1ff', title: '重命名' }
+  if (c.includes('C')) return { letter: 'C', color: '#4fc1ff', title: '复制' }
+  if (c.startsWith('A') || c[1] === 'A') return { letter: 'A', color: '#73c991', title: '新增' }
+  if (c.startsWith('D') || c[1] === 'D') return { letter: 'D', color: '#f14c4c', title: '已删除' }
+  return { letter: 'M', color: '#e2c08d', title: '已修改' }
+}
+
+// 拉取任务目录（root）的 git 状态，构建「绝对路径 → 状态」与「含改动的目录集合」存到 container.__git
+async function loadGitStatus(container, root, task) {
+  let res = { isGit: false, entries: [] }
+  try { res = await fsapi('gitStatus', { path: root, taskId: task && task.id }) } catch {}
+  const files = new Map()
+  const dirs = new Set()
+  const nr = normSlash(root)
+  if (res && res.isGit && Array.isArray(res.entries)) {
+    for (const en of res.entries) {
+      const abs = normSlash(root + '/' + en.rel)
+      files.set(abs, statusInfo(en.code))
+      let d = abs
+      for (let guard = 0; guard < 200; guard++) {
+        const slash = d.lastIndexOf('/')
+        if (slash < 0) break
+        d = d.slice(0, slash)
+        if (d.length < nr.length) break
+        dirs.add(d)
+        if (d === nr) break
+      }
+    }
+  }
+  container.__git = { files, dirs }
 }
 
 async function newEntry(dirPath, isDir, container) {

@@ -94,23 +94,53 @@ const MIME_BY_EXT = {
 const PREVIEW_LIMIT = 50 * 1024 * 1024
 const notFound = () => new Response('not found', { status: 404 })
 
-// HTML 预览协议：zzwork-file://local/<编码后的绝对路径>，仅允许读任务根内文件，
-// 以便页面里的相对 css/js/图片也走同一协议正常加载
+// HTML/PDF 预览协议：zzwork-file://local/<路径>，以便页面里的相对 css/js/图片也走同一协议正常加载。
+// pathname 去掉前导 / 后按前缀路由：
+//   C:/dir/a.html            本地盘（相对资源同样走本协议）
+//   wsl$/Ubuntu/dir/a.html   WSL（经 UNC 由本地 fs 直接读）
+//   ssh/<envId>/dir/a.html   远程 SSH（经 SFTP 读原始字节）
+function mimeOf(p) {
+  return MIME_BY_EXT[path.extname(p).toLowerCase()] || 'application/octet-stream'
+}
+
+async function servePreviewFile(rel) {
+  const headers = { 'content-type': mimeOf(rel), 'cache-control': 'no-store' }
+  const ssh = /^ssh\/([^/]+)(\/.*)$/i.exec(rel)
+  if (ssh) {
+    let rp
+    try { rp = assertRemoteInside('ssh://' + ssh[1] + ssh[2]) } catch { return new Response('forbidden', { status: 403 }) }
+    try {
+      return new Response(await remotefs.readBuffer(rp.envId, rp.remotePath, PREVIEW_LIMIT), { headers })
+    } catch (e) {
+      const msg = String((e && e.message) || e)
+      if (/超过|too large|limit/.test(msg)) return new Response('too large', { status: 413 })
+      return notFound()
+    }
+  }
+  let abs
+  if (/^[\\/]{2}wsl/i.test(rel) || /^wsl[$.]/i.test(rel) || /^wsl\//i.test(rel)) {
+    // 还原成 UNC：wsl$/Ubuntu/... → \\wsl$\Ubuntu\...
+    abs = '\\\\' + rel.replace(/^[\\/]+/, '').replace(/\//g, '\\')
+  } else if (/^[a-zA-Z]:[\\/]/.test(rel)) {
+    abs = path.resolve(rel)
+  } else {
+    return notFound()
+  }
+  if (!insideTaskRoot(abs)) return new Response('forbidden', { status: 403 })
+  const st = fs.statSync(abs)
+  if (!st.isFile()) return notFound()
+  if (st.size > PREVIEW_LIMIT) return new Response('too large', { status: 413 })
+  return new Response(fs.readFileSync(abs), { headers })
+}
+
 function registerProtocol(protocol) {
-  protocol.handle('zzwork-file', (req) => {
+  protocol.handle('zzwork-file', async (req) => {
     try {
       const u = new URL(req.url)
       if (u.hostname !== 'local') return notFound()
-      const p = decodeURIComponent(u.pathname || '')
-      if (!/^\/[a-zA-Z]:\//.test(p)) return notFound()
-      const abs = path.resolve(p.slice(1))
-      if (!insideTaskRoot(abs)) return new Response('forbidden', { status: 403 })
-      const st = fs.statSync(abs)
-      if (!st.isFile()) return notFound()
-      if (st.size > PREVIEW_LIMIT) return new Response('too large', { status: 413 })
-      return new Response(fs.readFileSync(abs), {
-        headers: { 'content-type': MIME_BY_EXT[path.extname(abs).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' }
-      })
+      let p = decodeURIComponent(u.pathname || '')
+      if (!p.startsWith('/')) return notFound()
+      return await servePreviewFile(p.slice(1))
     } catch { return notFound() }
   })
 }
@@ -135,6 +165,11 @@ module.exports = {
       if (st.size > 20 * 1024 * 1024) throw new Error('文件超过 20MB，已取消打开')
       return fs.readFileSync(abs, 'utf8')
     })
+    ipcMain.handle('zz:fs:extractText', (e, p) => {
+      if (parseRemotePath(p.path)) throw new Error('远程文档暂不支持抽取')
+      const abs = assertInside(p.path)
+      return require('./docExtract').extractText(abs)
+    })
     ipcMain.handle('zz:fs:readFileExternal', (_e, p) => readFileExternal(p.path))
     ipcMain.handle('zz:fs:readBase64', (_e, p) => {
       if (parseRemotePath(p.path)) throw new Error('远程图片暂不支持预览')
@@ -153,6 +188,7 @@ module.exports = {
       const abs = assertInside(p.path)
       fs.mkdirSync(path.dirname(abs), { recursive: true })
       fs.writeFileSync(abs, p.content, 'utf8')
+      try { require('./notes').noteChanged(abs) } catch {}
       return true
     })
     ipcMain.handle('zz:fs:mkdir', (_e, p) => {
@@ -171,6 +207,7 @@ module.exports = {
       const from = assertInside(p.from)
       const to = assertInside(p.to)
       fs.renameSync(from, to)
+      try { const n = require('./notes'); n.noteChanged(from); n.noteChanged(to) } catch {}
       return true
     })
     ipcMain.handle('zz:fs:delete', (_e, p) => {
@@ -178,6 +215,7 @@ module.exports = {
       if (r) return remotefs.remove(r.envId, r.remotePath)
       const abs = assertInside(p.path)
       fs.rmSync(abs, { recursive: true, force: true })
+      try { require('./notes').noteChanged(abs) } catch {}
       return true
     })
     ipcMain.handle('zz:fs:stat', (_e, p) => {
@@ -186,6 +224,15 @@ module.exports = {
       const abs = assertInside(p.path)
       const st = fs.statSync(abs)
       return { size: st.size, mtime: st.mtimeMs, dir: st.isDirectory() }
+    })
+    ipcMain.handle('zz:fs:gitStatus', async (_e, p) => {
+      const { getStore } = require('./store')
+      const { resolveTaskEnv } = require('../../core/envs')
+      const S = getStore()
+      const task = p.taskId ? S.getTask(p.taskId) : null
+      const fakeTask = task || { path: p.path }
+      const env = resolveTaskEnv(S, fakeTask)
+      return require('./changes').repoStatus(fakeTask, env, p.path || fakeTask.path)
     })
     ipcMain.handle('zz:fs:exists', (_e, p) => {
       const r = parseRemotePath(p.path)

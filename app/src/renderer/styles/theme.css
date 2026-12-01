@@ -143,6 +143,12 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .trash-acts { display: none; margin-left: 4px; gap: 0; flex: 0 0 auto }
 #zzv .trash-acts .ib { width: 18px; height: 18px }
 #zzv .ib.danger:hover { color: #f85149; background: rgba(248,81,73,.12) }
+/* 归档 */
+#zzv .row.archive-head { margin-top: 4px; border-top: 1px solid var(--bd); padding-top: 2px; height: 25px }
+#zzv .row.archive-head .nm { color: var(--dim) }
+#zzv .row.archive-item:hover .archive-acts { display: inline-flex }
+#zzv .archive-acts { display: none; margin-left: 4px; gap: 0; flex: 0 0 auto }
+#zzv .archive-acts .ib { width: 18px; height: 18px }
 #zzv .dot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto }
 #zzv .dot.ok { background: var(--ok) }
 #zzv .dot.warn { background: var(--warn) }
@@ -213,6 +219,9 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .fr:hover { color: var(--fg) }
 #zzv .fr.sel { color: var(--fg); background: rgba(56,189,248,.15); border-radius: 4px; box-shadow: inset 2px 0 0 var(--accent) }
 #zzv .fr.sel .nm { color: var(--fg) }
+#zzv .fr .nm { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#zzv .fr .gitst { flex: 0 0 auto; font-size: 11px; font-weight: 700; padding: 0 2px; letter-spacing: .3px }
+#zzv .fr .gitdot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: #e2c08d; opacity: .8 }
 #zzv .pane#pane-info.on { display: block }
 #zzv #pane-session.on { display: block }
 #zzv .seswrap { display: flex; height: 100%; min-height: 0 }
@@ -398,6 +407,15 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .fm-input input { flex: 1; background: var(--card); border: 1px solid var(--bd2); border-radius: 6px; padding: 6px 9px;
   font-size: 12px; color: var(--fg); outline: none; font-family: inherit }
 #zzv .fm-input input:focus { border-color: var(--accent) }
+/* 归档任务只读：隐藏一切「对话 / 生成」入口，仅可查看 */
+#zzv #featureMapHost.fm-ro .fm-input,
+#zzv #featureMapHost.fm-ro #fmUpdate,
+#zzv #featureMapHost.fm-ro #fmImplAll,
+#zzv #featureMapHost.fm-ro #fmDiscuss,
+#zzv #featureMapHost.fm-ro #fmEmptyGen { display: none }
+#zzv #boardHost.bd-ro .bd-input,
+#zzv #boardHost.bd-ro .bd-rail,
+#zzv #boardHost.bd-ro #bdClear { display: none }
 /* ---- 画板 ---- */
 #zzv .bd-tools { display: flex; align-items: center; gap: 2px; padding: 5px 8px; border-bottom: 1px solid var(--bd); flex-wrap: wrap; flex: 0 0 auto }
 #zzv .bd-tools .sp { flex: 1 }
@@ -450,6 +468,19 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .bd-arrow-preview { stroke: var(--accent); stroke-dasharray: 4 3; fill: none }
 #zzv .aiwrap { display: flex; height: 100% }
 #zzv .chatcol { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; height: 100% }
+/* 笔记库任务信息：隐藏会话改动列表 */
+#zzv .nchlist { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px }
+#zzv .nchbar { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--dim); padding: 2px 0 4px }
+#zzv .nchbar .sp, #zzv .nch-head .sp { flex: 1 1 auto }
+#zzv .nch { border: 1px solid var(--bd); border-radius: 7px; background: var(--card); overflow: hidden }
+#zzv .nch-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; user-select: none }
+#zzv .nch-op { font-size: 10.5px; color: var(--accent); border: 1px solid var(--bd); border-radius: 9px; padding: 0 6px; flex: 0 0 auto }
+#zzv .nch-title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#zzv .nch-from, #zzv .nch-time { color: var(--faint); font-size: 11px; flex: 0 0 auto }
+#zzv .nch-body { border-top: 1px solid var(--bd); padding: 8px 10px }
+#zzv .nch-sub { font-size: 11px; color: var(--dim); margin: 6px 0 2px }
+#zzv .nch-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; line-height: 1.6;
+  max-height: 240px; overflow: auto; background: var(--side); border-radius: 5px; padding: 6px 8px }
 #zzv .ctop { display: flex; align-items: center; gap: 9px; padding: 7px 14px; border-bottom: 1px solid var(--bd);
   font-size: 11.5px; flex: 0 0 auto }
 #zzv .agent { color: var(--ai); font-weight: 500; font-size: 12px }
@@ -716,6 +747,10 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv #previewHost .mdview { flex: 1; min-height: 0; overflow: auto; padding: 20px 26px; font-size: 13px; line-height: 1.75 }
 #zzv #previewHost .jsonview { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 14px 18px;
   white-space: pre; font-family: var(--mono, monospace); font-size: 12.5px; line-height: 1.55; color: var(--fg) }
+#zzv #previewHost .pvhint { font-size: 10.5px; color: var(--faint); padding: 1px 6px; border: 1px solid var(--bd); border-radius: 10px }
+#zzv #previewHost .docview { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 20px 26px;
+  white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.7; color: var(--fg) }
+#zzv #previewHost .docview.hint { color: var(--dim); display: flex; align-items: center; justify-content: center; padding: 30px }
 #zzv .filetoolbar { position: absolute; top: 0; right: 0; z-index: 5; display: flex; gap: 6px;
   padding: 6px 10px; background: linear-gradient(180deg, var(--bg), transparent) }
 #zzv .dirty { color: var(--warn); font-size: 11px }

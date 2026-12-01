@@ -1,5 +1,5 @@
 // 编辑区 tab 条与 pane 切换
-import { state, emit } from '../lib/state.js'
+import { state, emit, activeTask, isNotesVault } from '../lib/state.js'
 import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 import { showContextMenu } from '../components/contextMenu.js'
 
@@ -9,7 +9,7 @@ const FIXED = [
   { pane: 'ai', icon: 'message-square', label: 'AI 对话' }
 ]
 
-const PANES = ['info', 'inbox', 'session', 'ai', 'file', 'item', 'settings', 'board', 'card']
+const PANES = ['info', 'inbox', 'session', 'ai', 'file', 'item', 'settings', 'board', 'card', 'note']
 
 export function showPane(name) {
   state.pane = name
@@ -24,10 +24,12 @@ export function showPane(name) {
       t.classList.toggle('on', name === 'card' && t.getAttribute('data-card') === state.cardActive)
       return
     }
-    t.classList.toggle('on', t.getAttribute('data-pane') === name && !t.hasAttribute('data-file'))
+    t.classList.toggle('on', t.getAttribute('data-pane') === name && !t.hasAttribute('data-file') && !t.hasAttribute('data-note'))
   })
   const activeFileTab = bar.querySelector(`.tab[data-file="${cssEsc(state.activeFile || '')}"]`)
   if (name === 'file' && activeFileTab) activeFileTab.classList.add('on')
+  const activeNoteTab = bar.querySelector(`.tab[data-note="${cssEsc(state.notePath || '')}"]`)
+  if (name === 'note' && activeNoteTab) activeNoteTab.classList.add('on')
   emit('pane-changed', name)
 }
 
@@ -73,16 +75,26 @@ export function renderTabs() {
   }
 
   // 固定 tab（任务信息/会话管理/AI 对话）始终常驻左侧、不参与横向滚动；
-  // 只有文件 tab 进入可滚动的区域，标签过多时右侧出现箭头
+  // 只有文件/笔记 tab 进入可滚动的区域，标签过多时右侧出现箭头
   const pinned = []
   const scroll = []
   if (!state.taskId) {
     const on = state.pane === 'info' ? ' on' : ''
     pinned.push(`<div class="tab${on}" data-pane="info">${ic('info', 12)}<span>未选择任务</span></div>`)
   } else {
+    const t = activeTask()
+    const vault = isNotesVault(t)
     for (const f of FIXED) {
       const on = state.pane === f.pane ? ' on' : ''
       pinned.push(`<div class="tab${on}" data-pane="${f.pane}">${ic(f.icon, 12)}<span>${f.label}</span><span class="pin"></span></div>`)
+    }
+    // 笔记像文件一样作为可滚动、可关闭的 tab（固定在三个固定 tab 右侧）
+    if (vault) {
+      for (const nt of state.noteTabs) {
+        const on = state.pane === 'note' && state.notePath === nt.path ? ' on' : ''
+        scroll.push(`<div class="tab${on}" data-pane="note" data-note="${esc(nt.path)}" title="${esc(nt.path)}">
+          ${ic('notebook', 12)}<span>${esc(nt.name)}${nt.dirty ? ' •' : ''}</span><span class="x" title="关闭">×</span></div>`)
+      }
     }
     for (const ft of state.fileTabs) {
       const on = state.pane === 'file' && state.activeFile === ft.path ? ' on' : ''
@@ -107,13 +119,24 @@ function bindTabClicks(bar) {
       if (e.target.classList.contains('x')) {
         e.stopPropagation()
         if (pane === 'card') emit('card-close', cardId)
+        else if (pane === 'note') emit('note-close', t.getAttribute('data-note'))
         else emit('file-close', t.getAttribute('data-file'))
         return
       }
       if (pane === 'card') { emit('card-activate', cardId); return }
+      if (pane === 'note') { emit('note-activate', t.getAttribute('data-note')); return }
       if (pane === 'file') emit('file-activate', t.getAttribute('data-file'))
       else showPane(pane)
     })
+    if (t.getAttribute('data-pane') === 'note') {
+      t.addEventListener('contextmenu', (e) => {
+        e.preventDefault()
+        const path = t.getAttribute('data-note')
+        showContextMenu(e.clientX, e.clientY, [
+          { label: '关闭笔记', action: () => emit('note-close', path) }
+        ])
+      })
+    }
     // 文件 tab 右键：关闭右侧 / 关闭左侧 / 关闭全部
     if (t.getAttribute('data-pane') === 'file') {
       t.addEventListener('contextmenu', (e) => {

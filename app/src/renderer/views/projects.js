@@ -1,6 +1,6 @@
 // 项目视图：分组 + 任务树
 import { store, fsapi, dialog, env as envApi } from '../lib/api.js'
-import { state, emit } from '../lib/state.js'
+import { state, emit, isArchived, isNotesVault } from '../lib/state.js'
 import { $, esc, ic, taskIcon, refreshIcons, joinPath, safeName, dirname, envLabelFromPath, fmtTime } from '../lib/ui.js'
 import { reloadTasks, reloadGroups, reloadTrash } from '../lib/data.js'
 import { promptText, openModal } from '../components/modal.js'
@@ -157,7 +157,7 @@ export function renderProjects() {
   const byGroup = new Map()
   const ungrouped = []
   for (const t of state.tasks) {
-    if (t.scope === 'board') continue
+    if (t.scope === 'board' || isArchived(t) || isNotesVault(t)) continue
     if (!match(t)) continue
     if (t.group_id && groupIds.has(t.group_id)) {
       if (!byGroup.has(t.group_id)) byGroup.set(t.group_id, [])
@@ -236,6 +236,23 @@ export function renderProjects() {
               <button class="ib danger" data-trash-act="purge" title="彻底删除">${ic('x', 12)}</button>
             </span></div>`).join('')
         : `<div class="empty" style="padding:8px 12px">回收站为空</div>`
+    }
+    // 归档（已完成的非看板任务，固定在回收站下方）
+    const arch = state.tasks.filter(isArchived)
+    markup += `<div class="row g archive-head${state.archiveOpen ? ' open' : ''}" data-archive="1">
+      ${ic(state.archiveOpen ? 'chevron-down' : 'chevron-right', 12)}
+      ${ic('archive', 13, '#8b949e')}
+      <span class="nm">归档</span><span class="ds">${arch.length}</span></div>`
+    if (state.archiveOpen) {
+      markup += arch.length
+        ? arch.map((t) => `<div class="row t2 archive-item" data-archive-task="${esc(t.id)}" title="${esc(t.path || '')}">
+            ${ic('file-check', 12)}
+            <span class="nm">${esc(t.name)}</span>
+            <span class="ds">${esc(fmtTime(t.updated_at) || '')}</span>
+            <span class="archive-acts">
+              <button class="ib" data-archive-act="restore" title="恢复到进行中">${ic('rotate-ccw', 12)}</button>
+            </span></div>`).join('')
+        : `<div class="empty" style="padding:8px 12px">暂无归档任务</div>`
     }
   }
   if (!markup) {
@@ -319,6 +336,37 @@ export function renderProjects() {
         { label: '打开任务目录', icon: 'folder-open', action: () => fsapi('openPath', { path: t.path }).catch((err) => toast(err.message, 'err')) },
         { sep: true },
         { label: '彻底删除', icon: 'trash-2', danger: true, action: () => purgeTrashTask(t) }
+      ])
+    })
+  })
+
+  const archiveHead = body.querySelector('[data-archive]')
+  if (archiveHead) {
+    archiveHead.addEventListener('click', () => {
+      state.archiveOpen = !state.archiveOpen
+      renderProjects()
+    })
+  }
+  body.querySelectorAll('[data-archive-task]').forEach((row) => {
+    const t = state.tasks.find((x) => x.id === row.getAttribute('data-archive-task'))
+    if (!t) return
+    row.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-archive-act]')
+      if (btn) {
+        e.stopPropagation()
+        if (btn.getAttribute('data-archive-act') === 'restore') restoreArchived(t)
+        return
+      }
+      emit('select-task', t.id)
+    })
+    row.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      showContextMenu(e.clientX, e.clientY, [
+        { label: '在信息页打开', icon: 'info', action: () => emit('select-task', t.id) },
+        { label: '恢复到进行中', icon: 'rotate-ccw', action: () => restoreArchived(t) },
+        { sep: true },
+        { label: '打开任务目录', icon: 'folder-open', action: () => fsapi('openPath', { path: t.path }).catch((err) => toast(err.message, 'err')) }
       ])
     })
   })
@@ -643,6 +691,13 @@ async function emptyTrash() {
   await reloadTrash()
   renderProjects()
   toast('回收站已清空')
+}
+
+async function restoreArchived(task) {
+  await store('tasks.update', { id: task.id, patch: { status: 'active' } })
+  await reloadTasks()
+  renderProjects()
+  toast(`已恢复到进行中：「${task.name}」`)
 }
 
 async function newGroup(parentId) {

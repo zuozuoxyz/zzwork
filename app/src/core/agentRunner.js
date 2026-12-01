@@ -1,5 +1,5 @@
 // zzwork 执行体运行器：在任务文件所在环境（本机/WSL/SSH）拉起 CLI agent 并流式回传
-const { spawn, exec, execFile } = require('child_process')
+const { spawn, exec, execFile, execFileSync } = require('child_process')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
@@ -25,24 +25,54 @@ function resolveEnv(taskPath, agent) {
   return { kind: 'local' }
 }
 
-// Claude Code 在 Windows 上要求 Git Bash；从 PATH 里找到 git 目录兜底
+// Claude Code 在 Windows 上要求 Git Bash，且不会自己从 PATH 找到它：PATH 里通常只有 git.exe
+// （如 Git\cmd），而 bash.exe 在 Git\bin / Git\usr\bin。这里跨机器通用地推导 bash.exe 的绝对路径
+// （不写死盘符）：来源依次为进程 PATH、注册表里的系统/用户 PATH、where git、常见安装目录。
+let gitBashCache
+function registryPathValue() {
+  if (process.platform !== 'win32') return ''
+  const out = []
+  for (const key of ['HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment', 'HKCU\\Environment']) {
+    try {
+      const s = execFileSync('reg', ['query', key, '/v', 'Path'], { encoding: 'utf8', windowsHide: true, timeout: 4000 })
+      const m = /REG_(?:EXPAND_)?SZ\s+(.+)/.exec(s)
+      if (m) out.push(m[1].trim().replace(/%([^%]+)%/g, (_, k) => process.env[k] || ''))
+    } catch {}
+  }
+  return out.join(path.delimiter)
+}
 function detectGitBash() {
   if (process.platform !== 'win32') return ''
+  if (gitBashCache !== undefined) return gitBashCache
   const preset = process.env.CLAUDE_CODE_GIT_BASH_PATH
-  if (preset && fs.existsSync(preset)) return preset
-  const cands = []
-  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
-    if (!/git/i.test(dir)) continue
-    const root = path.dirname(dir)
-    cands.push(path.join(root, 'bin', 'bash.exe'), path.join(dir, 'bash.exe'))
+  if (preset && fs.existsSync(preset)) return (gitBashCache = preset)
+  const roots = new Set()
+  // PATH 里的 git 目录本身与其上一级都可能藏着 Git 根（\cmd 或 \usr\bin 等）
+  const addFromDir = (dir) => { if (dir) { roots.add(dir); roots.add(path.dirname(dir)) } }
+  const pathDirs = `${process.env.PATH || ''}${path.delimiter}${registryPathValue()}`.split(path.delimiter)
+  for (const dir of pathDirs) if (/git/i.test(dir)) addFromDir(dir)
+  // where git：拿到 git.exe 真实位置（即便 PATH 被启动器精简，只要 reg/where 能命中）
+  try {
+    const where = execFileSync('where', ['git.exe'], { encoding: 'utf8', windowsHide: true, timeout: 4000 })
+    for (const exe of where.split(/\r?\n/)) if (exe.trim()) addFromDir(path.dirname(exe.trim()))
+  } catch {}
+  for (const base of [process.env.ProgramFiles, process.env.ProgramW6432, process.env['ProgramFiles(x86)'],
+    process.env.LocalAppData && path.join(process.env.LocalAppData, 'Programs')]) {
+    if (base) roots.add(path.join(base, 'Git'))
   }
-  cands.push('C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files (x86)\\Git\\bin\\bash.exe')
-  return cands.find((p) => fs.existsSync(p)) || ''
+  const subs = [['bin', 'bash.exe'], ['usr', 'bin', 'bash.exe'], ['mingw64', 'bin', 'bash.exe'], ['mingw32', 'bin', 'bash.exe']]
+  for (const root of roots) {
+    for (const sub of subs) {
+      const p = path.join(root, ...sub)
+      try { if (fs.existsSync(p)) return (gitBashCache = p) } catch {}
+    }
+  }
+  return (gitBashCache = '')
 }
 
 // ---- 安装检测（结果缓存 60s / 环境）----
 const detectCache = new Map()
-function clearDetectCache() { detectCache.clear() }
+function clearDetectCache() { detectCache.clear(); gitBashCache = undefined }
 function sh(cmd, timeoutMs) {
   return new Promise((resolve) => {
     exec(cmd, { timeout: timeoutMs || 6000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
@@ -251,10 +281,46 @@ function makeDecoder() {
 const NOT_FOUND_RE = /不是内部或外部命令|is not recognized as an internal or external command|command not found|不是可运行的程序|No such file or directory/i
 
 function closeError(code, output, name) {
-  if (NOT_FOUND_RE.test(String(output || ''))) {
+  const tail = String(output || '').trim()
+  if (NOT_FOUND_RE.test(tail)) {
     return `未找到命令「${name}」，请确认已安装并在 PATH 中，或在「环境」中修改该执行体的启动命令。`
   }
-  return `${name} 退出码 ${code}`
+  // 把真实 stderr 末尾并入错误提示，避免「退出码 1」把根因（如缺 git-bash、鉴权失败）一起吞掉
+  const hint = tail ? '：' + (tail.length > 800 ? tail.slice(-800) : tail) : ''
+  return `${name} 退出码 ${code}${hint}`
+}
+
+// ---- 回合看门狗：卡死（长时间无输出）与复读（模型输出陷入重复）自动中止 ----
+// 阈值可用环境变量 ZZWORK_TURN_IDLE_MS 覆盖（毫秒）；默认连续 15 分钟无输出判为卡死。
+function turnIdleMs() {
+  const v = Number(process.env.ZZWORK_TURN_IDLE_MS)
+  return Number.isFinite(v) && v > 0 ? v : 15 * 60 * 1000
+}
+// 检测文本尾部是否由某个短单元（1..24 字）连续重复构成——模型复读的典型特征。
+// 需至少覆盖 600 字且重复次数 ≥ 30，避免正常文本误判。
+function degenerateRepeat(buf) {
+  const s = String(buf || '')
+  for (let u = 1; u <= 24; u++) {
+    const need = Math.max(30, Math.ceil(600 / u))
+    const total = u * need
+    if (s.length < total) continue
+    const tail = s.slice(-total)
+    const unit = tail.slice(0, u)
+    if (!unit.trim()) continue
+    let ok = true
+    for (let i = u; i < total; i += u) { if (tail.slice(i, i + u) !== unit) { ok = false; break } }
+    if (ok) return unit
+  }
+  return ''
+}
+// 复读中止时的用户可见原因（说清楚是被自动中断、为什么、怎么办）
+function repeatAbortReason(unit) {
+  const shown = String(unit || '').replace(/\s+/g, ' ').trim().slice(0, 20) || '同一内容'
+  return `已自动中止本轮：模型输出陷入重复循环（「${shown}」在连续重复），继续只会空耗 token，因此已中断。可把任务拆小或换个说法后重试。`
+}
+function idleAbortReason(idleMs) {
+  const mins = Math.max(1, Math.round(idleMs / 60000))
+  return `已自动中止本轮：连续 ${mins} 分钟没有任何新输出（疑似模型网关无响应或执行体卡死）。可稍后重试，或检查「环境 / 模型网关」配置。`
 }
 // 远端探测：CLI 常装在 ~/.local/bin、~/.opencode/bin、nvm 等目录，非交互 shell 的 PATH 往往缺失。
 // 注意 1：WSL 的 wsl.exe 会丢弃形如 VAR=... 的独立赋值语句，故统一用 env PATH=... sh -c。
@@ -554,6 +620,47 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
 
   let child, carry = ''
   let partialSeen = false
+  let repBuf = ''
+  // 运行中插入：本进程写了多少个 user 帧 / 已收到多少个 result 帧。
+  // 每个 user 帧通常对应一个 result；两者相等即本轮（含注入的追加回合）结束。
+  // 少数 CLI 可能把注入帧并入当前回合、只产出一个 result——此时用宽限计时兜底收尾。
+  let sentCount = 0
+  let resultCount = 0
+  const resultParts = []
+  let graceTimer = null
+  const clearGrace = () => { if (graceTimer) { try { clearTimeout(graceTimer) } catch {} graceTimer = null } }
+  // 图片以 base64 内容块随帧下发（local/WSL/SSH 通用）
+  const buildUserContent = (text, atts) => {
+    const content = text ? [{ type: 'text', text }] : []
+    for (const a of atts || []) {
+      const m = /^data:([^;]+);base64,(.*)$/.exec(String(a.dataUrl || ''))
+      if (m) content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } })
+    }
+    if (!content.length) content.push({ type: 'text', text: '' })
+    return content
+  }
+  // 写一个 user 帧到运行中的进程 stdin（初始回合与运行中插入共用）
+  const writeUserFrame = (text, atts) => {
+    try {
+      child.stdin.write(JSON.stringify({
+        type: 'user', message: { role: 'user', content: buildUserContent(text, atts) }, parent_tool_use_id: null
+      }) + '\n')
+      sentCount++
+      lastAct = Date.now()
+      return true
+    } catch { return false }
+  }
+  // 统一转发 assistant 文本增量，并顺带做复读检测（命中则中止本轮并说明原因）
+  const feedText = (t) => {
+    if (!t) return
+    onDelta && onDelta(t)
+    repBuf = (repBuf + t).slice(-6000)
+    const unit = degenerateRepeat(repBuf)
+    if (unit) {
+      try { killTree(child) } catch {}
+      finish(repeatAbortReason(unit))
+    }
+  }
   const askInputs = new Map() // request_id -> AskUserQuestion 原始 input（回答时并回 updatedInput）
   // 权限控制响应：写回 control_response，resolve 该 can_use_tool 请求
   const writeControl = (requestId, response) => {
@@ -576,12 +683,13 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
     if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) {
       onMeta && onMeta(sidKey, ev.session_id)
     } else if (ev.type === 'stream_event' && ev.event) {
+      clearGrace() // 有新的模型输出：说明注入帧已在当前/下一回合被处理，取消兜底收尾
       partialSeen = true
       const e = ev.event
       if (e.type === 'content_block_delta') {
         const d = e.delta || {}
         if (d.type === 'thinking_delta' && d.thinking) onThinking && onThinking(d.thinking)
-        else if (d.type === 'text_delta' && d.text) onDelta && onDelta(d.text)
+        else if (d.type === 'text_delta' && d.text) feedText(d.text)
       } else if (e.type === 'content_block_start') {
         const cb = e.content_block || {}
         if (cb.type === 'tool_use') {
@@ -592,10 +700,11 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
         }
       }
     } else if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+      clearGrace()
       for (const c of ev.message.content) {
         // 有 partial 流时以增量为准，整块内容只用来补齐工具调用参数
         if (c.type === 'thinking' && c.thinking) { if (!partialSeen) onThinking && onThinking(c.thinking) }
-        else if (c.type === 'text' && c.text) { if (!partialSeen) onDelta && onDelta(c.text) }
+        else if (c.type === 'text' && c.text) { if (!partialSeen) feedText(c.text) }
         else if (c.type === 'tool_use') {
           if (c.name === 'TodoWrite') {
             const plan = normalizePlan(c.input && c.input.todos)
@@ -649,9 +758,25 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
       }
     } else if (ev.type === 'result') {
       if (ev.session_id) onMeta && onMeta(sidKey, ev.session_id)
-      if (ev.usage) usage = ev.usage
-      // result 是最后一帧；在此收尾，避免 close 时再回调一次 onDone（重复落库）
-      finish(null, ev.result || '')
+      if (ev.usage) {
+        usage = usage || { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+        for (const k of Object.keys(usage)) usage[k] += Number(ev.usage[k]) || 0
+      }
+      resultParts.push(ev.result || '')
+      resultCount++
+      lastAct = Date.now()
+      if (resultCount >= sentCount) {
+        // 本轮（含运行中注入的追加回合）已全部完成，在此收尾，避免 close 时重复回调 onDone
+        finish(null, resultParts.filter(Boolean).join('\n\n'))
+      } else if (!graceTimer) {
+        // 还有注入帧未产出对应 result：通常是「注入的下一回合尚未开始」。若该 CLI 把注入并入当前
+        // 回合、不再产出新的 result，则在宽限期内无任何新输出时兜底收尾，避免一直挂起等不到 result。
+        graceTimer = setTimeout(() => {
+          graceTimer = null
+          if (finished) return
+          finish(null, resultParts.filter(Boolean).join('\n\n'))
+        }, 10000)
+      }
     }
   }
 
@@ -673,15 +798,20 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
 
   let finished = false
   let errAcc = ''
+  let wd = null
+  let lastAct = Date.now()
   const decOut = makeDecoder()
   const decErr = makeDecoder()
   const finish = (err, result) => {
     if (finished) return; finished = true
+    clearGrace()
+    if (wd) { try { clearInterval(wd) } catch {} }
     try { child.stdin.end() } catch {}
     try { cleanupSettings && cleanupSettings() } catch {}
     if (err) onError && onError(err); else onDone && onDone(result || '', usage)
   }
   child.stdout.on('data', (b) => {
+    lastAct = Date.now()
     carry += decOut(b)
     const lines = carry.split('\n'); carry = lines.pop()
     lines.forEach(handleLine)
@@ -696,20 +826,24 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
     if (carry) handleLine(carry)
     if (!finished) finish(code === 0 ? null : closeError(code, errAcc, 'claude'))
   })
-  // 双向 stream-json：以 user 帧写 prompt，stdin 保持打开以接收权限控制响应；
-  // 回合结束时由 finish() 关闭 stdin，进程随之退出。图片以 base64 内容块随帧下发（local/WSL/SSH 通用）
+  // 卡死看门狗：超过 idleMs 没有任何 stdout 输出即判为卡死，杀掉进程并说明原因，避免无限挂起
+  const idleMs = turnIdleMs()
+  wd = setInterval(() => {
+    if (finished) { try { clearInterval(wd) } catch {} return }
+    if (Date.now() - lastAct >= idleMs) {
+      try { killTree(child) } catch {}
+      finish(idleAbortReason(idleMs))
+    }
+  }, Math.min(30000, Math.max(1000, Math.floor(idleMs / 4))))
+  // 双向 stream-json：以 user 帧写 prompt，stdin 保持打开以接收权限控制响应与运行中插入的消息；
+  // 回合（含注入的追加回合）结束时由 finish() 关闭 stdin，进程随之退出。
   const effPrompt = resumeSystemText ? (resumeSystemText + '\n\n' + (prompt || '')) : prompt
-  const content = effPrompt ? [{ type: 'text', text: effPrompt }] : []
-  for (const a of attachments || []) {
-    const m = /^data:([^;]+);base64,(.*)$/.exec(String(a.dataUrl || ''))
-    if (m) content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } })
-  }
-  if (!content.length) content.push({ type: 'text', text: '' })
-  const userFrame = { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null }
-  child.stdin.write(JSON.stringify(userFrame) + '\n')
+  writeUserFrame(effPrompt, attachments)
   return {
     kill: () => killTree(child),
     child,
+    // 运行中插入：在回合尚未结束时，把新消息作为额外 user 帧写入同一进程（--input-format stream-json 实时输入）
+    inject: (text, atts) => writeUserFrame(text, atts),
     // 回答某次 AskUserQuestion（answers 为 null 表示用户取消/拒绝）
     answer: (requestId, answers) => {
       const orig = askInputs.get(requestId) || {}
@@ -865,7 +999,7 @@ async function runGeneric({ task, agent, prompt, model, envVars, extraArgs, meta
         const add = text.startsWith(prev) ? text.slice(prev.length) : (prev ? '\n' : '') + text
         if (!add) return
         if (item.type === 'reasoning') onThinking && onThinking(add)
-        else { out += add; onDelta && onDelta(add) }
+        else { out += add; onDelta && onDelta(add); guardRepeat(add) }
         return
       }
       const failed = item.exit_code != null && item.exit_code !== 0
@@ -880,18 +1014,33 @@ async function runGeneric({ task, agent, prompt, model, envVars, extraArgs, meta
   let out = '', finished = false
   let errOut = ''
   let ocSidSeen = !!sid // 已续接的不再重复捕获
+  let wd = null
+  let lastAct = Date.now()
+  let repBuf = ''
   const decOut = makeDecoder()
   const decErr = makeDecoder()
   const cleanOut = ansiFilter()
   const cleanErr = ansiFilter()
   const finish = (err) => {
     if (finished) return; finished = true
+    if (wd) { try { clearInterval(wd) } catch {} }
     if (failMsg) { onError && onError(failMsg); return }
     err ? (onError && onError(err)) : (onDone && onDone(out))
   }
+  // assistant 文本进复读检测（命中则杀进程并说明原因）
+  const guardRepeat = (t) => {
+    if (!t || finished) return
+    repBuf = (repBuf + t).slice(-6000)
+    const unit = degenerateRepeat(repBuf)
+    if (unit) {
+      try { killTree(child) } catch {}
+      finish(repeatAbortReason(unit))
+    }
+  }
   child.stdout.on('data', (b) => {
+    lastAct = Date.now()
     if (!jsonMode) {
-      const s = cleanOut.push(decOut(b)); out += s; onDelta && onDelta(s)
+      const s = cleanOut.push(decOut(b)); out += s; onDelta && onDelta(s); guardRepeat(s)
       // opencode 会话 id 尽力而为：从输出里嗅探一次，命中则下次续接（未实测，捕获不到就回退纯文本历史）
       if (agent.id === 'opencode' && onMeta && !ocSidSeen) {
         const m = String(s).match(/\bses_[A-Za-z0-9]{8,}\b/)
@@ -926,6 +1075,15 @@ async function runGeneric({ task, agent, prompt, model, envVars, extraArgs, meta
     if (!jsonMode && !out.trim() && errOut.trim()) { out = errOut; onDelta && onDelta(errOut) }
     finish(code === 0 ? null : closeError(code, jsonMode ? (errTail || out) : (errOut || out), cmdName || agent.name))
   })
+  // 卡死看门狗：超过 idleMs 无任何 stdout 输出即判为卡死，杀进程并说明原因
+  const idleMs = turnIdleMs()
+  wd = setInterval(() => {
+    if (finished) { try { clearInterval(wd) } catch {} return }
+    if (Date.now() - lastAct >= idleMs) {
+      try { killTree(child) } catch {}
+      finish(idleAbortReason(idleMs))
+    }
+  }, Math.min(30000, Math.max(1000, Math.floor(idleMs / 4))))
   return { kill: () => killTree(child), child }
 }
 

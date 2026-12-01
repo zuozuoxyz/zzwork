@@ -24,9 +24,41 @@ function emitReply(input) {
     usage: { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 500, cache_creation_input_tokens: 100 } })
 }
 
+function emitOverflow() {
+  // 模拟内部 MaaS 网关拒绝超大请求体（上下文超限）：应用应自动压缩会话并重试
+  const text = 'API Error: 400 {"error":{"type":"invalid_request_error","code":"400001","message":"The request is invalid: the request was rejected by an internal MaaS component. Please check the request body, required fields, and request format.","source":"client"}}'
+  out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
+  out({ type: 'assistant', message: { content: [{ type: 'text', text }] } })
+  out({ type: 'result', result: text, session_id: 'fake-claude-session',
+    usage: { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+}
+
 function emitMain(raw, imgs) {
   const rawText = String(raw || '').trim()
   const input = (imgs ? `[IMG:${imgs}] ` : '') + rawText
+  // [[STALL]]：发出 init 后不再输出、永不结束，模拟网关无响应导致的卡死（看门狗应自动中止）
+  if (rawText.indexOf('[[STALL]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    return
+  }
+  // [[PARTIALFAIL]]：先产出半截答复再以非零码崩溃，验证「中断前已生成内容」不会整轮丢失
+  if (rawText.indexOf('[[PARTIALFAIL]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '半截输出内容' } } })
+    out({ type: 'assistant', message: { content: [{ type: 'text', text: '半截输出内容' }] } })
+    setTimeout(() => process.exit(3), 120)
+    return
+  }
+  // [[REPEAT]]：持续输出同一短语，模拟模型陷入复读（看门狗应自动中止）
+  if (rawText.indexOf('[[REPEAT]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    for (let i = 0; i < 220; i++) {
+      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Now ' } } })
+    }
+    return
+  }
+  // [[OVERFLOW]]：仅在「续接既有会话（--resume）」时报 MaaS 400；压缩后重试（无 --resume）正常回复
+  if (rawText.indexOf('[[OVERFLOW]]') >= 0 && process.argv.includes('--resume')) { emitOverflow(); return }
   out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
   out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'CLAUDE-THINK 先理解输入' } } })
   out({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'CLAUDE-THINK 先理解输入' }] } })
@@ -39,6 +71,17 @@ function emitMain(raw, imgs) {
     // 模拟 run_in_background：后台常驻命令 + 立即返回的 shell id
     out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tool_bg', name: 'Bash', input: { command: 'npm run dev', run_in_background: true } }] } })
     out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool_bg', content: 'Command running in background with ID: bash_1' }] } })
+  }
+  if (rawText.indexOf('[[WORKBUSY]]') >= 0) {
+    // 持续产出新的「运行中」步骤（不发 tool_result，保持 running），期间不断触发流式就地刷新，
+    // 用于验证运行中展开「正在思考/运行过程」工作框后，展开态与节点不被刷新回收
+    let n = 0
+    const iv = setInterval(() => {
+      n++
+      out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'busy_' + n, name: 'Bash', input: { command: 'echo step' + n } }] } })
+      if (n >= 28) { clearInterval(iv); emitReply(input) }
+    }, 120)
+    return
   }
   if (rawText.indexOf('[[SLOW]]') >= 0) {
     // 延迟收尾：给测试留出「运行中切换任务」的窗口

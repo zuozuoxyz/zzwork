@@ -19,6 +19,7 @@ export const state = {
   tasks: [],
   trash: [],           // 回收站中的任务
   trashOpen: false,
+  archiveOpen: false,  // 归档折叠区（已完成的非看板任务）
   envs: [],
   skills: [],
   mcp: [],
@@ -28,7 +29,10 @@ export const state = {
   workdir: '',
   detected: {},        // envId -> { list, at }
   envConn: {},         // envId -> { ok, message, at } 真实连接测试结果
-  changes: []          // 本次会话改动的文件 [{ path, name }]
+  changes: [],         // 本次会话改动的文件 [{ path, name }]
+  notePath: null,      // 当前打开的笔记文件路径（笔记库任务下）
+  noteName: '',        // 当前笔记标题（编辑区 tab / 标题栏）
+  noteTabs: []         // 打开的笔记标签 [{ path, name, dirty }]
 }
 
 const subs = new Map()
@@ -51,6 +55,19 @@ export function activeTask() {
   return state.tasks.find((t) => t.id === state.taskId) || null
 }
 
+// 归档 = 已完成的「非看板」任务（work/code）。看板卡片的已完成不算归档。
+export function isArchived(t) {
+  return !!t && (t.scope || 'long') !== 'board' && t.status === 'done'
+}
+
+// 笔记库 = 内部任务（type/scope 'note' 或 meta.notesVault），复用三面板与对话，但对外不可见
+export function isNotesVault(t) {
+  if (!t) return false
+  if (t.scope === 'note' || t.type === 'note') return true
+  const m = typeof t.meta === 'string' ? parseJSON(t.meta, {}) : (t.meta || {})
+  return m.notesVault === true
+}
+
 export function parseJSON(s, dflt) {
   try { return JSON.parse(s) } catch { return dflt }
 }
@@ -70,4 +87,25 @@ export function agentById(id) {
 
 export function modelById(id) {
   return state.models.find((m) => m.id === id) || state.models.find((m) => m.is_default) || null
+}
+
+// 执行体 → 模型提供方类型约束：
+//   claude-code 走 Anthropic 消息协议 → 只列 Anthropic 提供方
+//   其他 CLI（codex/opencode/zcode…）→ 只列 OpenAI 兼容提供方
+//   内置 / 外部执行体不限类型
+export function agentModelType(agentId) {
+  if (!agentId || agentId === 'builtin' || agentId === 'external') return ''
+  if (agentId === 'claude-code') return 'anthropic'
+  return 'openai_compatible'
+}
+
+// 按执行体筛选可用模型（provider 缺 type 视为 openai_compatible）
+export function modelsForAgent(agentId, models = state.models, providers = state.providers) {
+  const want = agentModelType(agentId)
+  if (!want) return models
+  const typeById = new Map(providers.map((p) => [p.id, p.type]))
+  return models.filter((m) => {
+    const t = typeById.get(m.provider_id) || m.type || 'openai_compatible'
+    return want === 'anthropic' ? t === 'anthropic' : t !== 'anthropic'
+  })
 }

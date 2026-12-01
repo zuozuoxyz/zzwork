@@ -466,3 +466,93 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 #zzv .bchat-in .bta { min-height: 54px }
 #zzv .bchat-act { display: flex; align-items: center; gap: 8px; justify-content: flex-end }
 #zzv .bchat-act .sp { flex: 1 }
+
+/* 笔记：左侧列表 + 编辑区 Markdown */
+#zzv .notes-search { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid var(--bd); color: var(--faint) }
+#zzv .notes-search input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: var(--fg); font-size: 12px; font-family: inherit }
+#zzv .notes-search input::placeholder { color: var(--faint) }
+#zzv .noterow { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px; cursor: pointer; font-size: 12.5px; color: var(--dim) }
+#zzv .noterow:hover { background: rgba(255,255,255,.055); color: var(--fg) }
+#zzv .noterow.on { background: rgba(57,148,188,.18); color: var(--fg) }
+#zzv .noterow .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#zzv .noterow .when { flex: none; font-size: 10px; color: var(--faint) }
+#zzv .noterow .lucide { flex: none; color: var(--faint) }
+#zzv .noterow.on .lucide { color: var(--accent) }
+#zzv .bookrow { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; cursor: pointer; font-size: 12.5px; color: var(--fg); user-select: none }
+#zzv .bookrow:hover { background: rgba(255,255,255,.055) }
+#zzv .bookrow .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500 }
+#zzv .bookrow .chev { flex: none; color: var(--faint) }
+#zzv .bookrow .lucide { flex: none; color: var(--brand) }
+#zzv .noterow.dragging, #zzv .bookrow.dragging { opacity: .45 }
+#zzv .noterow.drop-before, #zzv .bookrow.drop-before { box-shadow: inset 0 2px 0 var(--accent) }
+#zzv .noterow.drop-after, #zzv .bookrow.drop-after { box-shadow: inset 0 -2px 0 var(--accent) }
+#zzv .searchres { padding: 6px 10px 7px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,.04) }
+#zzv .searchres:hover { background: rgba(255,255,255,.055) }
+#zzv .searchres.on { background: rgba(57,148,188,.18) }
+#zzv .searchres .sr-top { display: flex; align-items: center; gap: 6px; min-width: 0 }
+#zzv .searchres .sr-top .lucide { flex: none; color: var(--faint) }
+#zzv .searchres .nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--fg) }
+#zzv .searchres .folder { flex: none; margin-left: auto; font-size: 10px; color: var(--faint); max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#zzv .searchres .sr-exc { margin-top: 3px; font-size: 11.5px; line-height: 1.5; color: var(--dim); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical }
+
+/* 笔记回收站（面板底部独立区，与上方笔记列表之间可拖动调整高度） */
+#zzv .notes-split { flex: 0 0 5px; cursor: row-resize; background: transparent; border-top: 1px solid var(--bd) }
+#zzv .notes-split:hover, #zzv .notes-split.dragging { background: var(--accent); opacity: .5 }
+#zzv .notes-split[hidden] { display: none }
+#zzv .ntrash { flex: 0 0 auto; display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-top: 1px solid var(--bd) }
+#zzv .ntrash.open { border-top: 0 }
+#zzv .ntrash .ntrash-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 2px 0 }
+#zzv .ntrash-head { display: flex; align-items: center; gap: 6px; height: 26px; flex: 0 0 auto; padding: 0 10px; cursor: pointer; font-size: 12.5px; color: var(--dim); user-select: none }
+#zzv .ntrash-head:hover { background: rgba(255,255,255,.055); color: var(--fg) }
+#zzv .ntrash-head .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#zzv .ntrash-head .ds { font-size: 10px; color: var(--faint) }
+#zzv .ntrash-head .lucide { flex: none; color: var(--faint) }
+#zzv .ntrash-head .ib { width: 18px; height: 18px; margin-left: 4px }
+#zzv .ntrash-item { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px 0 26px; font-size: 12.5px; color: var(--dim) }
+#zzv .ntrash-item:hover { background: rgba(255,255,255,.04); color: var(--fg) }
+#zzv .ntrash-item .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#zzv .ntrash-item .when { flex: none; font-size: 10px; color: var(--faint) }
+#zzv .ntrash-item .lucide { flex: none; color: var(--faint) }
+#zzv .ntrash-acts { display: none; margin-left: 4px; gap: 0; flex: 0 0 auto }
+#zzv .ntrash-item:hover .ntrash-acts { display: inline-flex }
+#zzv .ntrash-acts .ib { width: 18px; height: 18px }
+#zzv .ntrash-acts .ib.danger:hover { color: #f87171 }
+
+#zzv .pane#pane-note.on { display: flex; flex-direction: column; overflow: hidden }
+#zzv .notewrap { display: flex; flex-direction: column; flex: 1; min-height: 0 }
+#zzv .notehead { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-bottom: 1px solid var(--bd); color: var(--fg); flex: none }
+#zzv .notehead .lucide { color: var(--faint) }
+#zzv .notehead .t { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46% }
+#zzv .notehead .sp { flex: 1 }
+#zzv .note-saved { font-size: 11px; color: var(--faint); transition: color .15s; flex: none }
+#zzv .note-saved.dirty { color: var(--brand) }
+#zzv .notebody { flex: 1; min-height: 0; overflow: auto; background: var(--bg) }
+#zzv .note-page { max-width: 780px; margin: 0 auto; padding: 26px 44px 120px; outline: none; color: var(--fg);
+  font-size: 14.5px; line-height: 1.8; min-height: 100%; box-sizing: border-box;
+  font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif }
+#zzv .note-page:empty::before { content: attr(data-ph); color: var(--faint) }
+#zzv .note-page:focus { outline: none }
+#zzv .note-page h1 { font-size: 1.6em; font-weight: 700; margin: .5em 0 .4em }
+#zzv .note-page h2 { font-size: 1.3em; margin: .7em 0 .35em }
+#zzv .note-page h3 { font-size: 1.12em }
+#zzv .note-page p { margin: .55em 0 }
+#zzv .note-page ul, #zzv .note-page ol { padding-left: 1.6em }
+#zzv .note-page pre { cursor: text; white-space: pre-wrap; padding: 10px 12px; border-radius: 8px }
+#zzv .note-page blockquote { color: var(--dim) }
+#zzv .notetools { display: flex; align-items: center; gap: 1px }
+#zzv .notetools .ntb { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--dim); border-radius: 5px; cursor: pointer; padding: 0 }
+#zzv .notetools .ntb:hover { background: rgba(255,255,255,.08); color: var(--fg) }
+#zzv .notetools .ntb svg { width: 15px; height: 15px }
+#zzv .notetools .ntb-sep { width: 1px; height: 16px; background: var(--bd); margin: 0 5px }
+#zzv .note-book { display: inline-flex; align-items: center; gap: 4px; height: 24px; max-width: 200px; padding: 0 8px; margin-right: 8px;
+  border: 1px solid var(--bd); border-radius: 5px; background: transparent; color: var(--dim); cursor: pointer; font-size: 11.5px }
+#zzv .note-book:hover { background: rgba(255,255,255,.06); color: var(--fg) }
+#zzv .note-book .lucide { color: var(--faint); flex: none }
+#zzv .note-book #noteBookName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+
+/* 笔记库会话管理：只保留会话记录，隐藏提示词 / 改动 / 右栏功能图与画板 */
+#zzv .seswrap.vault #sesPromptBlock,
+#zzv .seswrap.vault #sesChangesBlock,
+#zzv .seswrap.vault #sesDivider,
+#zzv .seswrap.vault .sescvs { display: none !important }

@@ -1,12 +1,12 @@
 // AI 对话 pane：多会话切换、执行体/模型选择、变更卡片、子代理与编排
-import { chat as chatApi, store, onChatEvent, fsapi, invoke } from '../lib/api.js'
+import { chat as chatApi, store, onChatEvent, fsapi, invoke, dialog } from '../lib/api.js'
 import { $, esc, ic, refreshIcons, joinPath, fmtTok } from '../lib/ui.js'
 import { renderMarkdown, highlightIn, enhanceMarkdown, bindMarkdownClicks, openImageZoom } from '../components/markdown.js'
 import { toast } from '../components/toast.js'
 import { showContextMenu } from '../components/contextMenu.js'
 import { openDiffTab } from './editor.js'
 import { showPane } from './tabs.js'
-import { emit, on, state } from '../lib/state.js'
+import { emit, on, state, isArchived, isNotesVault } from '../lib/state.js'
 import { markTaskRead } from '../lib/unread.js'
 
 let taskId = null
@@ -381,6 +381,16 @@ export function initChatView() {
     const sid = btn.getAttribute('data-session')
     if (sid && sid !== sessionId) renderChat(taskId, sid)
   })
+  $('#aiSessionList').addEventListener('contextmenu', (e) => {
+    const btn = e.target.closest('[data-session]')
+    if (!btn || !btn.getAttribute('data-session-deletable')) return
+    e.preventDefault()
+    const sid = btn.getAttribute('data-session')
+    const s = (info && info.sessions || []).find((x) => x.id === sid)
+    showContextMenu(e.clientX, e.clientY, [
+      { label: '删除会话', icon: 'trash-2', danger: true, action: () => deleteChatSession(sid, s) }
+    ])
+  })
 
   $('#chatInner').addEventListener('click', (e) => {
     const ob = e.target.closest('[data-open-diff]')
@@ -543,6 +553,14 @@ export async function renderChat(id, sid) {
       return
     }
     sessionId = next.session ? next.session.id : null
+    // 归档任务只读：禁用发送，提示可去「归档」恢复为进行中
+    const ci = $('#chatInput'), sb = $('#chatSend')
+    if (isArchived(next.task)) {
+      if (ci) { ci.disabled = true; ci.placeholder = '该任务已完成并归档，仅可查看；可在左侧「归档」恢复为进行中。' }
+      if (sb) sb.disabled = true
+    } else if (ci) {
+      ci.placeholder = '继续发送…（Enter 发送，Shift+Enter 换行）'
+    }
     adoptTaskQueue()
     messages = (next.messages || []).map((m) => ({ ...m, meta: parseMeta(m.meta) }))
     // 本轮仍在跑：主进程给出快照（步骤/计划/待回答提问只在本轮内存里），重建进行中的气泡
@@ -587,9 +605,11 @@ export function refreshChatHeader() {
   if (!info || !info.task) return
   const list = $('#aiSessionList')
   if (list) {
+    const mainId = (info.sessions[0] || {}).id // 首个非 ask 会话即主会话（init 已过滤 ask）
     list.innerHTML = (info.sessions || []).map((s) => {
       const label = (s.kind === 'subagent' ? '子 · ' : '') + (s.title || '会话')
-      return `<button class="chsess-item${s.id === sessionId ? ' on' : ''}" data-session="${esc(s.id)}" title="${esc(label)}">${esc(label)}</button>`
+      const deletable = s.id !== mainId ? ' data-session-deletable="1"' : ''
+      return `<button class="chsess-item${s.id === sessionId ? ' on' : ''}" data-session="${esc(s.id)}"${deletable} title="${esc(label)}">${esc(label)}</button>`
     }).join('')
   }
   updateButtons()
@@ -712,7 +732,8 @@ function thinkRow(p, live) {
     <div class="thinktext">${esc(p.text || '')}</div></div>`
 }
 
-function workboxHtml(group, live) {
+// 工作框的展示模型（供整段渲染与流式就地更新共用，避免两处逻辑漂移）
+function workboxModel(group, live) {
   const running = live && group.some((p) => (p.t === 'think' && p.ms == null) || (p.t === 'tool' && (p.status || 'running') === 'running'))
   const thinkMs = group.reduce((n, p) => n + (p.t === 'think' ? (p.ms != null ? p.ms : (live && p.at ? Date.now() - p.at : 0)) : 0), 0)
   const tools = group.filter((p) => p.t === 'tool')
@@ -726,13 +747,54 @@ function workboxHtml(group, live) {
     const t = [...group].reverse().find((p) => p.t === 'tool' && (p.status || 'running') === 'running')
     head = last && last.t === 'think' ? '正在思考…' : t ? '正在执行 ' + (t.detail || t.name || '') : '正在处理…'
   }
-  const icon = running ? '<span class="tspin"></span>' : `<span class="wbic">${ic('check-check', 13)}</span>`
+  const iconHtml = running ? '<span class="tspin"></span>' : `<span class="wbic">${ic('check-check', 13)}</span>`
+  const durText = total && !running ? '· ' + fmtDur(total) : ''
   const rows = group.map((p) => (p.t === 'think' ? thinkRow(p, live) : p.t === 'tool' ? stepRow(p) : '')).join('')
-  return `<details class="workbox"${running ? ' data-running="1"' : ''}><summary>${icon}
-    <span class="gbsum${running ? ' run' : ''}" title="${esc(head)}">${esc(head)}</span>
-    ${total && !running ? `<span class="tdur">· ${esc(fmtDur(total))}</span>` : ''}
+  return { running, head, iconHtml, durText, rows }
+}
+
+function workboxHtml(group, live) {
+  const m = workboxModel(group, live)
+  return `<details class="workbox"${m.running ? ' data-running="1"' : ''}><summary>${m.iconHtml}
+    <span class="gbsum${m.running ? ' run' : ''}" title="${esc(m.head)}">${esc(m.head)}</span>
+    ${m.durText ? `<span class="tdur">${esc(m.durText)}</span>` : ''}
     <span class="wbchev">${ic('chevron-right', 12)}</span></summary>
-    <div class="wbtl">${rows}</div></details>`
+    <div class="wbtl">${m.rows}</div></details>`
+}
+
+// 就地把已有 workbox 更新到最新状态：保留 <details>/<summary> 元素本体（展开状态与点击都不被摧毁），
+// 只更新头部文案、图标、耗时与展开区行内容。这是「运行中点不开/一直转圈」的修复关键。
+function updateWorkbox(details, group, live) {
+  const m = workboxModel(group, live)
+  if (m.running) details.setAttribute('data-running', '1')
+  else details.removeAttribute('data-running')
+  const summary = details.querySelector(':scope > summary')
+  if (!summary) return
+  // 图标：运行中=转圈，否则=对勾；仅在状态切换时替换，避免无谓的 DOM 变动打断点击
+  const curIcon = summary.firstElementChild
+  const isSpin = !!curIcon && curIcon.classList.contains('tspin')
+  if (isSpin !== m.running) {
+    const wrap = document.createElement('span')
+    wrap.innerHTML = m.iconHtml
+    const next = wrap.firstElementChild
+    if (next) { if (curIcon) curIcon.replaceWith(next); else summary.prepend(next) }
+  }
+  const gb = summary.querySelector('.gbsum')
+  if (gb) {
+    if (gb.textContent !== m.head) { gb.textContent = m.head; gb.title = m.head }
+    gb.classList.toggle('run', m.running)
+  }
+  let td = summary.querySelector('.tdur')
+  if (m.durText) {
+    if (!td) {
+      td = document.createElement('span'); td.className = 'tdur'
+      const chev = summary.querySelector('.wbchev')
+      if (chev) summary.insertBefore(td, chev); else summary.appendChild(td)
+    }
+    if (td.textContent !== m.durText) td.textContent = m.durText
+  } else if (td) td.remove()
+  const tl = details.querySelector(':scope > .wbtl')
+  if (tl) { const st = tl.scrollTop; tl.innerHTML = m.rows; if (st) tl.scrollTop = st }
 }
 
 function renderParts(parts, streaming, plan) {
@@ -757,6 +819,84 @@ function renderParts(parts, streaming, plan) {
   const statusBlock = streaming ? runStatusHtml(parts) : ''
   if (statusBlock) out.push(statusBlock)
   return out.join('')
+}
+
+// —— 流式就地重组：复用已有顶层节点（尤其 workbox 的 <details>），只更新内容 ——
+// 目标：运行中用户点开「正在思考…」时，元素不被 90ms 一次的整段重排摧毁，展开状态得以保留。
+function partsSegments(parts) {
+  const segs = []
+  let i = 0
+  while (i < parts.length) {
+    const p = parts[i]
+    if (p.t === 'think' || p.t === 'tool') {
+      const group = []
+      while (i < parts.length && (parts[i].t === 'think' || parts[i].t === 'tool')) { group.push(parts[i]); i++ }
+      segs.push({ k: 'wb', group })
+    } else if (p.t === 'text') {
+      const buf = []
+      while (i < parts.length && parts[i].t === 'text') { buf.push(parts[i].text || ''); i++ }
+      segs.push({ k: 'text', text: buf.join('') })
+    } else i++
+  }
+  return segs
+}
+
+function segMatches(el, kind) {
+  if (!el) return false
+  if (kind === 'wb') return el.classList.contains('workbox')
+  if (kind === 'text') return el.classList.contains('abody')
+  if (kind === 'plan') return el.classList.contains('planlist')
+  if (kind === 'status') return el.classList.contains('runstatus')
+  return false
+}
+
+function buildSeg(seg, live, streaming) {
+  const wrap = document.createElement('div')
+  if (seg.k === 'wb') wrap.innerHTML = workboxHtml(seg.group, live)
+  else if (seg.k === 'text') wrap.innerHTML = `<div class="abody md">${renderMarkdown(seg.text)}${seg.cursor ? '<span class="cursor"></span>' : ''}</div>`
+  else if (seg.k === 'plan') wrap.innerHTML = planHtml(seg.plan)
+  else if (seg.k === 'status') wrap.innerHTML = runStatusHtml(seg.parts || [])
+  return wrap.firstElementChild
+}
+
+function applySeg(existing, seg, live, streaming) {
+  if (seg.k === 'wb') { updateWorkbox(existing, seg.group, live); return existing }
+  if (seg.k === 'text') {
+    existing.innerHTML = renderMarkdown(seg.text) + (seg.cursor ? '<span class="cursor"></span>' : '')
+    return existing
+  }
+  // 计划 / 运行状态固定在末尾，直接整块替换（非点击关键区域）
+  const fresh = buildSeg(seg, false, streaming)
+  if (fresh) existing.replaceWith(fresh)
+  return fresh || existing
+}
+
+function reconcileParts(container, parts, streaming, plan) {
+  const segs = partsSegments(parts)
+  const partsSegCount = segs.length
+  if (planHtml(plan)) segs.push({ k: 'plan', plan })
+  if (streaming && runStatusHtml(parts)) segs.push({ k: 'status', parts })
+  // 仅当「最后一个输出片段」就是工作框/正文时，才带上运行态/光标
+  if (streaming && partsSegCount) {
+    const lastSeg = segs[partsSegCount - 1]
+    if (lastSeg && lastSeg.k === 'text') lastSeg.cursor = true
+  }
+  let cur = container.firstElementChild
+  for (let s = 0; s < segs.length; s++) {
+    const seg = segs[s]
+    const live = streaming && seg.k === 'wb' && s === partsSegCount - 1
+    if (segMatches(cur, seg.k)) {
+      const used = applySeg(cur, seg, live, streaming)
+      cur = (used || cur).nextElementSibling
+    } else {
+      const node = buildSeg(seg, live, streaming)
+      if (!node) continue
+      if (cur) container.insertBefore(node, cur)
+      else container.appendChild(node)
+      cur = node.nextElementSibling
+    }
+  }
+  while (cur) { const n = cur.nextElementSibling; cur.remove(); cur = n }
 }
 
 // 底部常驻：后台仍运行的命令数（相当于 Claude Code 的“x shell”）
@@ -1006,11 +1146,20 @@ async function send() {
   const text = input.value.trim()
   const atts = pendingAttachments.map(({ name, mime, dataUrl, thumb, size }) => ({ name, mime, dataUrl, thumb, size }))
   if ((!text && !atts.length) || !taskId) return
+  if (info && isArchived(info.task)) return
   input.value = ''
   autosize()
   clearAttachments()
   drafts.delete(taskId) // 已发送，清掉该任务的草稿，切回时不再回填
-  // 统一入队：AI 正在回复时只排队、不打断；空闲时立即发出队首（含之前因出错暂停的队列）
+  // 运行中：优先把消息直接插入正在执行的回合（对齐 Claude Code TUI 的「在运行中投放」）；
+  // 执行体不支持或进程已结束时，退回排队、等本轮结束后再发。
+  if (running && runId) {
+    chatApi('inject', { taskId, sessionId, runId, text, attachments: atts }).then((r) => {
+      if (r && r.injected) return // 已插入，气泡由 user 事件回显
+      enqueue(text, atts)
+    }).catch(() => enqueue(text, atts))
+    return
+  }
   enqueue(text, atts)
   if (!running) drainIfQueued()
 }
@@ -1088,6 +1237,18 @@ async function newSession() {
   } catch (e) { toast('新建会话失败：' + e.message, 'err') }
 }
 
+async function deleteChatSession(sid, session) {
+  const name = (session && session.title) || '该会话'
+  const ok = await dialog('confirm', { message: `删除会话「${name}」？`, detail: '将删除该会话的全部消息与运行记录，无法恢复。主会话与隐藏会话不可删除。' })
+  if (!ok) return
+  try {
+    await store('sessions.delete', { id: sid })
+    if (sid === sessionId) await renderChat(taskId) // 删的是当前会话：重新初始化会回落到主会话
+    else { if (info) info.sessions = (info.sessions || []).filter((x) => x.id !== sid); refreshChatHeader() }
+    toast('已删除会话')
+  } catch (e) { toast('删除失败：' + e.message, 'err') }
+}
+
 export function handleEvent(ev) {
   if (!ev || ev.taskId !== taskId) return
   if (ev.sessionId && sessionId && ev.sessionId !== sessionId) return
@@ -1143,8 +1304,18 @@ export function handleEvent(ev) {
     return
   }
   if (type === 'user') {
+    // 运行中插入：先把当前正在流式输出的助手气泡定格，插入的用户消息才会排在其后，
+    // 后续被注入触发的输出则会自然开一个新的助手气泡（append-only 风格，与执行体一致）。
+    if (ev.injected) {
+      const cur = messages[messages.length - 1]
+      if (cur && cur.stream) {
+        cur.stream = false; cur.pending = false
+        try { closeStreamMsg(cur, {}) } catch {}
+        rerenderAt(messages.length - 1)
+      }
+    }
     const from = messages.length
-    messages.push({ id: ev.messageId, role: 'user', kind: 'text', content: ev.text, meta: { attachments: ev.attachments || [] } })
+    messages.push({ id: ev.messageId, role: 'user', kind: 'text', content: ev.text, meta: { attachments: ev.attachments || [], injected: !!ev.injected } })
     // 立即给出“思考中…”占位，避免执行体启动的几秒空白
     if (running && !messages.some((m) => m.stream)) {
       messages.push({
@@ -1204,6 +1375,20 @@ export function handleEvent(ev) {
     last.content += ev.text
     pushText(last, ev.text)
     scheduleStreamRender(last)
+    return
+  }
+  if (type === 'reset') {
+    // 主进程检测到上下文超限并自动压缩重试：清空本轮已流式输出的错误文本，用重试结果重新填充
+    cancelStreamRender()
+    const last = messages[messages.length - 1]
+    if (last && last.stream) {
+      last.content = ''
+      last.parts = []
+      last.thinking = ''
+      last.steps = []
+      last.plan = null
+      rerenderLast()
+    }
     return
   }
   if (type === 'done') {
@@ -1435,11 +1620,9 @@ function flushStreamRender(msg) {
   if (!container) { renderAll(); return }
   const sig = partsSig(msg.parts, msg.plan)
   if (container.dataset.sig !== sig) {
-    // 结构变化才整体重排；保留用户手动展开的 details 状态
-    const open = []
-    container.querySelectorAll(':scope > details').forEach((d, i) => { open[i] = d.open })
-    container.innerHTML = renderParts(msg.parts, true, msg.plan)
-    container.querySelectorAll(':scope > details').forEach((d, i) => { if (open[i] != null) d.open = open[i] })
+    // 就地重组并复用已有节点（尤其 workbox 的 <details>）：不再整段 innerHTML 重建，
+    // 这样用户运行中点开「正在思考…」不会被下一次刷新拆掉，展开状态与点击都得以保留。
+    reconcileParts(container, msg.parts || [], true, msg.plan)
     container.dataset.sig = sig
     refreshIcons()
     // 流式期间跳过高成本的代码高亮与富内容增强（图片/路径探测、代码工具条、大量 IPC），
@@ -1541,7 +1724,7 @@ async function updateMention() {
 function otherTaskItems(filter) {
   const f = String(filter || '').toLowerCase()
   const list = (state.tasks || [])
-    .filter((t) => t.id !== taskId && (t.scope || 'long') !== 'board')
+    .filter((t) => t.id !== taskId && (t.scope || 'long') !== 'board' && !isNotesVault(t))
     .filter((t) => !f || String(t.name || '').toLowerCase().includes(f) || String(t.brief || '').toLowerCase().includes(f))
     .slice(0, f ? 14 : 12)
   const isCode = (t) => t.type === 'code'

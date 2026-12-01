@@ -500,6 +500,33 @@ export default [
     }
   },
   {
+    name: '上下文超网关上限：自动压缩会话并重试本轮',
+    async run(app) {
+      const t = await bindTask(app, '溢出压缩任务', { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, '溢出压缩任务')
+      await openAiTab(app)
+      // 第一轮正常回复，建立 claude 会话 sid
+      await sendChat(app, '第一轮')
+      await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：第一轮'))`, 20000, '第一轮回复渲染')
+      await app.waitFor(`(async () => {
+        const ss = await window.zzwork.invoke('store', 'sessions.list', { taskId: ${JSON.stringify(t.id)} })
+        return ss.some((s) => String(s.meta || '').includes('fake-claude-session'))
+      })()`, 10000, '应记录 claude 会话 sid')
+      // 第二轮：续接会话时报 MaaS 400（上下文超限）→ 应用应自动压缩（清 sid）并重试成功
+      await sendChat(app, '[[OVERFLOW]] 触发压缩')
+      await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：[[OVERFLOW]] 触发压缩'))`, 20000, '压缩后重试应得到正常回复')
+      const msgs = await messagesOf(app, t.id)
+      const lastText = msgs.filter((m) => m.role === 'assistant' && (m.kind || 'text') === 'text').pop()
+      assert.ok(lastText && lastText.content.includes('CLAUDE-FAKE 收到'), '最终回复应为重试成功的内容: ' + (lastText && lastText.content))
+      assert.ok(!/API Error: 400/.test(lastText.content), '不应把 400 错误串当作最终回复')
+      const auxs = msgs.filter((m) => m.kind === 'aux')
+      assert.ok(auxs.some((a) => String(a.meta || '').includes('上下文压缩')), '应产出「上下文压缩」提示')
+      // 压缩重试后应重新建立会话 sid（新会话）
+      const sessions = await app.store('sessions.list', { taskId: t.id })
+      assert.ok(sessions.some((s) => String(s.meta || '').includes('fake-claude-session')), '压缩后应重新记录 claude 会话 sid')
+    }
+  },
+  {
     name: '运行中切换任务再切回，执行步骤不丢',
     async run(app) {
       await ensureTask(app, '切换目标任务')
@@ -515,6 +542,12 @@ export default [
       await app.waitFor(`[...document.querySelectorAll('#chatInner .workbox .strow')].some(r => r.textContent.includes('echo hi'))`, 10000, '切回后执行步骤仍在')
       await app.waitFor(`(() => { const b = document.querySelector('#chatStop'); return !!b && getComputedStyle(b).display !== 'none' })()`, 5000, '切回后仍为运行中')
       await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b => b.textContent.includes('CLAUDE-FAKE') && b.textContent.includes('[[SLOW]]慢慢来'))`, 20000, '切回后继续输出并完成')
+      // 正文先于落库出现，等最终消息写入后再断言，避免读库竞态
+      await app.waitFor(`(async () => {
+        const msgs = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)} })
+        const last = msgs[msgs.length - 1]
+        return !!(last && last.role === 'assistant' && String(last.content).includes('CLAUDE-FAKE'))
+      })()`, 10000, '收尾消息落库')
       const msgs = await messagesOf(app, t.id)
       const last = msgs[msgs.length - 1]
       assert.ok(last && last.role === 'assistant' && last.content.includes('CLAUDE-FAKE'), '收尾消息应落库')
@@ -1088,6 +1121,52 @@ export default [
         try { if (t) await app.store('tasks.delete', { id: t.id }) } catch {}
         try { await app.store('providers.delete', { id: setup.pid }) } catch {}
       }
+    }
+  },
+  {
+    name: '运行中展开「运行过程」工作框后，流式刷新不回收（节点复用+保持展开）',
+    async run(app) {
+      // 用独立任务：避免与其它用例共用「主任务改名」时带来既有 claude 会话（--resume）干扰
+      const name = '流式展开任务'
+      await bindTask(app, name, { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, name)
+      await openAiTab(app)
+      await sendChat(app, '[[WORKBUSY]] 持续忙碌')
+      // 等运行中工作框出现（转圈图标 + 至少两个运行步骤）
+      await app.waitFor(`(() => {
+        const el = [...document.querySelectorAll('#chatInner .msg.a')].pop()
+        const w = el && el.querySelector('.workbox')
+        return !!w && !!w.querySelector('.tspin') && w.querySelectorAll('.strow').length >= 2
+      })()`, 20000, '运行中工作框出现')
+      // 展开工作框并在节点本体上打标记，记录展开时刻的行数
+      const first = await app.call(() => {
+        const el = [...document.querySelectorAll('#chatInner .msg.a')].pop()
+        const w = el && el.querySelector('.workbox')
+        if (!w) return null
+        w.__mark = 'KEEP'
+        if (!w.open) w.querySelector('summary').click()
+        return { open: w.open, rows: w.querySelectorAll('.strow').length, spinning: !!w.querySelector('.tspin') }
+      })
+      assert.ok(first, '应有工作框')
+      assert.ok(first.spinning, '工作框应处于运行中（有转圈图标）')
+      assert.ok(first.open, '点击后工作框应展开')
+      // 等后续更多运行步骤出现：这期间必然经历多次 90ms 流式就地刷新
+      await app.waitFor(`(() => {
+        const el = [...document.querySelectorAll('#chatInner .msg.a')].pop()
+        const w = el && el.querySelector('.workbox')
+        return !!w && w.querySelectorAll('.strow').length > ${first.rows}
+      })()`, 8000, '工作框持续新增运行步骤')
+      const after = await app.call(() => {
+        const el = [...document.querySelectorAll('#chatInner .msg.a')].pop()
+        const w = el && el.querySelector('.workbox')
+        return w ? { open: w.open, mark: w.__mark || '', rows: w.querySelectorAll('.strow').length } : null
+      })
+      assert.ok(after, '工作框应仍存在')
+      assert.equal(after.mark, 'KEEP', '展开的工作框应是同一 DOM 节点（流式就地复用，未被整段重建）')
+      assert.ok(after.open, '经历多次流式刷新后仍保持展开（点击不被刷新打断）')
+      assert.ok(after.rows > first.rows, '运行步骤应随流式增加')
+      // 等本轮结束
+      await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：[[WORKBUSY]] 持续忙碌'))`, 20000, '本轮完成')
     }
   }
 ]

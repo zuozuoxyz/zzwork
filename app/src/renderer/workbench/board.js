@@ -37,6 +37,7 @@ let view = { scale: 1, tx: 0, ty: 0 }
 let W = 640, H = 420
 let drag = null
 let sentHash = ''
+let readOnly = false
 let saveTimer = null
 let editor = null
 let editorCommit = null
@@ -91,7 +92,7 @@ export function initBoard() {
   $('#bdFit').addEventListener('click', fitView)
   setupFullscreen(host, $('#bdFullscreen'), () => fitView())
   $('#bdClear').addEventListener('click', async () => {
-    if (!taskId) return
+    if (!taskId || readOnly) return
     const empty = !(data.shapes && data.shapes.length) && !(data.edges && data.edges.length)
     if (!empty) {
       const ok = await dialog('confirm', { message: '清空整个画板？', detail: '画板上的所有图形与连线都会被清除，且不可撤销。' })
@@ -139,7 +140,7 @@ export function initBoard() {
   svg.addEventListener('pointerleave', () => { if (!drag && (hoverId || hoverAnchor)) { hoverId = null; hoverAnchor = null; render() } })
   svg.addEventListener('wheel', onWheel, { passive: false })
   svg.addEventListener('dblclick', (e) => {
-    if (tool !== 'select') return
+    if (readOnly || tool !== 'select') return
     const p = pointerPx(e)
     const hit = shapeAtPx(p.x, p.y)
     if (hit && hit.type !== 'pen') { openEditor(hit); return }
@@ -151,6 +152,7 @@ export function initBoard() {
 }
 
 function setTool(t) {
+  if (readOnly) return
   tool = t
   host.querySelectorAll('.bd-tools [data-tool]').forEach((x) => x.classList.toggle('on', x.getAttribute('data-tool') === tool))
   if (tool !== 'select' && tool !== 'arrow') { hoverId = null; hoverAnchor = null }
@@ -175,6 +177,7 @@ function onKeyDown(e) {
   const ae = document.activeElement
   if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) return
   if (e.code === 'Space') { space = true; updateCursor(); e.preventDefault(); return }
+  if (readOnly) return
   if (e.key === 'Escape') {
     if (drag) { drag = null; render() }
     else if (sel.size || selEdges.size) { sel = new Set(); selEdges = new Set(); render() }
@@ -366,6 +369,7 @@ function onPointerDown(e) {
     return
   }
   if (e.button !== 0) return
+  if (readOnly) return
   const p = pointerPx(e)
 
   if (tool === 'select') {
@@ -598,6 +602,7 @@ function bringToFront() {
 }
 
 function doFloatAct(act, btn) {
+  if (readOnly) return
   if (act === 'color') {
     const c = btn.getAttribute('data-c')
     for (const id of sel) { const s = shapeById(id); if (s) s.color = c }
@@ -875,7 +880,7 @@ function updateBadge() {
 
 // 画板补充描述：连同当前画板内容一起发给 AI（画板摘要由主进程在发送时注入）
 async function sendBoardAsk() {
-  if (!taskId) return
+  if (!taskId || readOnly) return
   flushEditor()
   const el = $('#bdAsk')
   const text = (el && el.value || '').trim()
@@ -901,13 +906,15 @@ function parseCanvas(raw) {
   return { v: 2, shapes: [], edges: [] }
 }
 
-export async function renderBoard(id) {
+export async function renderBoard(id, opts) {
+  readOnly = !!(opts && opts.readOnly)
   flushEditor()
   const prev = taskId
   taskId = id
   if (id !== prev) { const a = $('#bdAsk'); if (a) a.value = '' }
   sel = new Set(); selEdges = new Set(); drag = null; hoverId = null; hoverAnchor = null; closeEditor()
   if (!inited) initBoard()
+  if (host) host.classList.toggle('bd-ro', readOnly)
   const bt = $('#bdTitle')
   if (bt) bt.textContent = taskNameOf(id) || '画板'
   if (!id) { data = { v: 2, shapes: [], edges: [] }; sentHash = ''; render(); updateBadge(); return }

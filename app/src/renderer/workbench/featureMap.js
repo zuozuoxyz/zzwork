@@ -38,6 +38,7 @@ let implLoading = null          // 正在生成实现逻辑的节点 id
 let view = { scale: 1, tx: 0, ty: 0 }
 let W = 640, H = 420
 let drag = null
+let readOnly = false
 
 export function initFeatureMap() {
   if (inited) return
@@ -359,7 +360,7 @@ function showLoading(on, text) {
 
 // 叶子功能：无实现逻辑时按需懒生成，成功后下钻展示流程图
 async function drillOrImpl(n, box) {
-  if (implLoading || !n) return
+  if (readOnly || implLoading || !n) return
   if (box) box.classList.add('hidden')
   implLoading = n.id
   showLoading(true, `正在生成「${n.title}」的实现逻辑…`)
@@ -615,11 +616,12 @@ function contextText() {
 }
 
 function discuss() {
-  if (!sel.size) return
+  if (readOnly || !sel.size) return
   prefillChat(contextText() + '\n\n请围绕以上节点说明你的修改诉求：')
 }
 
 function sendAsk() {
+  if (readOnly) return
   const ask = ($('#fmAsk') && $('#fmAsk').value || '').trim()
   if (!ask) return
   const ctx = sel.size ? contextText() + '\n\n' : ''
@@ -648,8 +650,8 @@ function showDetail(n) {
     `<div class="factions">` +
     (kids ? `<button class="btn sm" id="fmDetailEnter">${ic('corner-down-right', 12)}<span>查看 ${childCount(n.id)} 个小功能</span></button>`
       : impl ? `<button class="btn sm" id="fmDetailEnter">${ic('corner-down-right', 12)}<span>查看实现逻辑</span></button>`
-        : canImpl ? `<button class="btn sm" id="fmDetailEnter">${ic('sparkles', 12)}<span>生成实现逻辑</span></button>` : '') +
-    `<button class="btn sm" id="fmDetailDiscuss">${ic('message-square', 12)}<span>讨论此节点</span></button></div>`
+        : (canImpl && !readOnly) ? `<button class="btn sm" id="fmDetailEnter">${ic('sparkles', 12)}<span>生成实现逻辑</span></button>` : '') +
+    (readOnly ? '' : `<button class="btn sm" id="fmDetailDiscuss">${ic('message-square', 12)}<span>讨论此节点</span></button>`) + `</div>`
   refreshIcons()
   box.classList.remove('hidden')
   box.querySelector('.x').addEventListener('click', () => box.classList.add('hidden'))
@@ -665,7 +667,7 @@ function showDetail(n) {
 }
 
 async function doUpdate() {
-  if (!taskId) return
+  if (!taskId || readOnly) return
   const btn = $('#fmUpdate')
   if (btn) btn.classList.add('spin')
   toast('正在更新功能流程…')
@@ -691,7 +693,7 @@ async function reload() {
 }
 
 async function doImplAll() {
-  if (!taskId) return
+  if (!taskId || readOnly) return
   const btn = $('#fmImplAll')
   if (btn) { btn.disabled = true; btn.classList.add('spin') }
   toast('正在为所有叶子功能补全实现逻辑…')
@@ -704,12 +706,14 @@ async function doImplAll() {
   finally { if (btn) { btn.disabled = false; btn.classList.remove('spin') } }
 }
 
-export async function renderFeatureMap(id) {
+export async function renderFeatureMap(id, opts) {
+  readOnly = !!(opts && opts.readOnly)
   taskId = id
   path = []
   focus = null
   sel = new Set()
   if (!inited) initFeatureMap()
+  if (host) host.classList.toggle('fm-ro', readOnly)
   const dbox = $('#fmDetail')
   if (dbox) dbox.classList.add('hidden')
   if (!id) { normalize(null); positions = new Map(); updateCrumb(); fitView(); return }
