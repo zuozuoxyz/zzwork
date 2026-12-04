@@ -682,4 +682,144 @@ async function repoStatus(task, env, root) {
   }
 }
 
-module.exports = { collect, saveCheckpoint, saveBaseline, checkpoint, parseMeta, snapshotTree, diffSnapshots, captureTurn, turnDiff, repoStatus }
+// ---------- 编辑器行内改动装饰：按文件就近找所属仓库，取 HEAD 版本作为基线 ----------
+
+// 在指定目录跑 git（本地/UNC 直读）；远程 ssh:// 暂不支持行内装饰，返回 isGit=false 交上层忽略
+function runGitIn(dir, args, timeout) {
+  return runFile('git', ['-C', dir, ...args], timeout)
+}
+
+// 取文件在其所属仓库 HEAD 中的内容。就近用文件所在目录执行 git，
+// 因此仓库是任务根、祖先目录，或某个子文件夹都能正确命中。
+const origCache = new Map()   // filePath -> { at, isGit, tracked, text }
+const ORIG_TTL = 5000
+
+async function fileOriginal(task, env, filePath) {
+  if (/^ssh:\/\//i.test(String(filePath))) return { isGit: false, tracked: false, text: '' }
+  const hit = origCache.get(filePath)
+  if (hit && Date.now() - hit.at < ORIG_TTL) return hit
+  let res = { isGit: false, tracked: false, text: '' }
+  try {
+    const dir = path.dirname(filePath)
+    const inside = (await runGitIn(dir, ['rev-parse', '--is-inside-work-tree']) || '').trim()
+    if (inside === 'true') {
+      const name = path.basename(filePath)
+      const blob = await runGitIn(dir, ['show', 'HEAD:./' + name])
+      res = { isGit: true, tracked: blob !== null, text: blob == null ? '' : String(blob) }
+    }
+  } catch {}
+  origCache.set(filePath, { at: Date.now(), ...res })
+  return { at: Date.now(), ...res }
+}
+
+const DIFF_TEXT_LIMIT = 400 * 1024
+
+// 把 unified diff 的 hunk 文本解析成「新文件坐标」的改动区间：
+// added 绿、modified 蓝、deleted 红（锚定到删除位置所在的新文件行，渲染层再按模型行数收敛）。
+// 连续的非上下文行视为一个变更块：块内既有 - 又有 + 视为「修改」，只有 + 为「新增」，只有 - 为「删除」。
+function parseHunkChanges(hunkText) {
+  const added = [], modified = [], deleted = []
+  const lines = String(hunkText || '').split(/\r?\n/)
+  let newLine = 0
+  let block = null
+  const flush = () => {
+    if (!block) return
+    if (block.neg === 0 && block.pos.length) {
+      added.push([block.pos[0], block.pos[block.pos.length - 1]])
+    } else if (block.pos.length) {
+      modified.push([block.pos[0], block.pos[block.pos.length - 1]])
+      deleted.push(block.startNew)
+    } else if (block.neg > 0) {
+      deleted.push(block.startNew)
+    }
+    block = null
+  }
+  for (const line of lines) {
+    if (line.startsWith('@@')) {
+      flush()
+      const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)
+      if (m) newLine = parseInt(m[3], 10) || 0
+      continue
+    }
+    if (line.startsWith('+')) {
+      if (!block) block = { neg: 0, pos: [], startNew: newLine }
+      block.pos.push(newLine); newLine++
+    } else if (line.startsWith('-')) {
+      if (!block) block = { neg: 0, pos: [], startNew: newLine }
+      block.neg++
+    } else if (line.startsWith(' ')) {
+      flush(); newLine++
+    }
+    // “\ No newline at end of file” 等非内容行忽略
+  }
+  flush()
+  const merge = (rs) => {
+    rs.sort((a, b) => a[0] - b[0])
+    const out = []
+    for (const [s, e] of rs) {
+      const last = out[out.length - 1]
+      if (last && s <= last[1] + 1) last[1] = Math.max(last[1], e)
+      else out.push([s, e])
+    }
+    return out
+  }
+  return { added: merge(added), modified: merge(modified), deleted: [...new Set(deleted)] }
+}
+
+// 计算某文件相对其仓库 HEAD 的行内改动，供编辑器最左侧竖条渲染。
+async function fileDiff(task, env, filePath, text) {
+  const cur = String(text == null ? '' : text)
+  if (cur.length > DIFF_TEXT_LIMIT) return { isGit: false, skipped: true }
+  const orig = await fileOriginal(task, env, filePath)
+  if (!orig.isGit) return { isGit: false }
+  if (!orig.tracked) return { isGit: true, tracked: false, wholeFile: true }
+  const a = orig.text.replace(/\r\n/g, '\n')
+  const b = cur.replace(/\r\n/g, '\n')
+  if (a === b) return { isGit: true, tracked: true, added: [], modified: [], deleted: [] }
+  let hunk = ''
+  try { hunk = await unifiedDiff(orig.text, cur) } catch {}
+  return { isGit: true, tracked: true, ...parseHunkChanges(hunk) }
+}
+
+// 文件树用：在 root（任务目录）范围内聚合「根/祖先仓」与各子目录仓库的状态条目。
+// 子仓发现仅对本地目录做（远程逐个探测代价过高，退回根仓状态）。
+async function repoStatusDeep(task, env, root) {
+  const dir = root || (task && task.path)
+  if (!dir) return { isGit: false, entries: [] }
+  const e = env || resolveEnv(dir, {})
+  const out = []
+  const seen = new Set()
+  const addRepo = async (repoDir, prefixRel) => {
+    let r
+    try { r = await repoStatus(task, e, repoDir) } catch { return }
+    if (!r || !r.isGit) return
+    for (const en of r.entries) {
+      const rel = prefixRel ? (prefixRel + '/' + en.rel) : en.rel
+      if (seen.has(rel)) continue
+      seen.add(rel)
+      out.push({ rel, code: en.code })
+    }
+  }
+  await addRepo(dir, '')
+  if (e.kind === 'local' && !/^ssh:\/\//i.test(dir)) {
+    let dirs = 0
+    const walk = async (abs, rel, depth) => {
+      if (depth > 6 || dirs >= 4000 || out.length >= 6000) return
+      let entries
+      try { entries = await fs.promises.readdir(abs, { withFileTypes: true }) } catch { return }
+      dirs++
+      if (rel && entries.some((x) => x.name === '.git')) await addRepo(abs, rel)
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue
+        const nm = ent.name
+        if (nm === '.git' || SKIP_DIRS.has(nm) || nm.startsWith('.')) continue
+        await walk(path.join(abs, nm), rel ? rel + '/' + nm : nm, depth + 1)
+        if (out.length >= 6000) return
+      }
+    }
+    await walk(dir, '', 0)
+  }
+  return { isGit: out.length > 0, entries: out }
+}
+
+module.exports = { collect, saveCheckpoint, saveBaseline, checkpoint, parseMeta, snapshotTree, diffSnapshots, captureTurn, turnDiff, repoStatus, repoStatusDeep, fileOriginal, fileDiff }

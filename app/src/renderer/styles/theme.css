@@ -222,6 +222,12 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .fr .nm { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 #zzv .fr .gitst { flex: 0 0 auto; font-size: 11px; font-weight: 700; padding: 0 2px; letter-spacing: .3px }
 #zzv .fr .gitdot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: #e2c08d; opacity: .8 }
+/* 编辑器最左侧 git 行内改动竖条（对齐 VS Code：新增绿 / 修改蓝 / 删除红） */
+.cdiff-add-gutter { border-left: 3px solid #2ea043; }
+.cdiff-mod-gutter { border-left: 3px solid #4f9bd9; }
+.cdiff-del-gutter { border-left: 3px solid #f14c4c; }
+.monaco-editor .cdiff-add-line { background: rgba(46,160,67,.12); }
+.monaco-editor .cdiff-mod-line { background: rgba(79,155,217,.12); }
 #zzv .pane#pane-info.on { display: block }
 #zzv #pane-session.on { display: block }
 #zzv .seswrap { display: flex; height: 100%; min-height: 0 }
@@ -643,6 +649,8 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
   display: inline-flex; align-items: center; gap: 5px }
 #zzv .btn:hover { background: rgba(255,255,255,.07) }
 #zzv .btn.pri { background: var(--brand); border-color: var(--brand); color: #fff }
+#zzv .btn.danger { background: #d6453f; border-color: #d6453f; color: #fff }
+#zzv .btn.danger:hover { background: #e0534d; border-color: #e0534d }
 #zzv .btn.sm { height: 23px; padding: 0 8px; font-size: 11px }
 #zzv .lrow { display: flex; align-items: center; gap: 9px; background: var(--card); border: 1px solid var(--bd);
   border-radius: 7px; padding: 8px 12px; margin-bottom: 6px; max-width: 640px; cursor: pointer }

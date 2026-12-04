@@ -18,6 +18,8 @@ async function ensureAI(app) {
     respond(body) {
       const msgs = (body && body.messages) || []
       const joined = msgs.map((m) => String(m.content || '')).join('\n')
+      // 自动命名调用：提示词里含「用户需求：」/「执行结果（节选）：」，返回一句短名
+      if (joined.includes('用户需求：') || joined.includes('执行结果（节选）')) return ['季度销售数据分析']
       if (joined.includes('追问题目')) return ['这是对追问的回答：', '可以这样继续推进。']
       return ['已根据标题与内容作答：', '建议先拆解为三步。']
     }
@@ -691,6 +693,26 @@ export default [
       // 收尾：关闭卡片标签回看板
       await app.call((id) => { const t = document.querySelector(`#tabbar .tab[data-card="${id}"] .x`); if (t) t.click(); return true }, card.id)
       await app.waitFor(() => document.querySelector('#pane-board').classList.contains('on'), 5000, '回到看板')
+    }
+  },
+  {
+    name: '未命名卡片执行完自动用模型生成名称',
+    async run(app) {
+      await ensureAI(app)
+      // 不填名称创建卡片：应落占位名
+      const card = await app.invoke('board', 'create', { content: '帮我整理季度销售数据分析' })
+      const c0 = (await boardList(app)).find((x) => x.id === card.id)
+      assert.equal(c0.name, '未命名卡片', '未填名称应为占位名')
+      await app.invoke('board', 'start', { id: card.id })
+      // 执行完成后应调用模型生成一句话名称并落库（不是占位名）
+      await app.waitFor(`(async () => {
+        const l = await window.zzwork.invoke('board', 'list')
+        const c = l.find((x) => x.id === ${JSON.stringify(card.id)})
+        return !!(c && c.name && c.name !== '未命名卡片')
+      })()`, 25000, '卡片应被自动命名')
+      const c = (await boardList(app)).find((x) => x.id === card.id)
+      assert.equal(c.name, '季度销售数据分析', '自动命名应为模型给出的名称：' + c.name)
+      assert.equal(c.status, 'review', '执行完应进入待审核')
     }
   },
   {

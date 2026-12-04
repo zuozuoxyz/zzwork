@@ -10,6 +10,80 @@ let ready = null
 const models = new Map()   // path -> { model, saved, dirty }
 let hostObserver = null
 
+// 编辑器最左侧 git 行内改动装饰（VS Code 配色：新增绿 / 修改蓝 / 删除红）
+let decoCollection = null
+let decoTimer = 0
+let decoGen = 0
+
+function gitDecoStyle(kind) {
+  if (kind === 'add') return { gutter: 'cdiff-add-gutter', line: 'cdiff-add-line', color: '#2ea043' }
+  if (kind === 'mod') return { gutter: 'cdiff-mod-gutter', line: 'cdiff-mod-line', color: '#007acc' }
+  return { gutter: 'cdiff-del-gutter', line: '', color: '#f14c4c' }
+}
+
+function clearGitDecorations() {
+  if (decoTimer) { clearTimeout(decoTimer); decoTimer = 0 }
+  if (decoCollection) { try { decoCollection.clear() } catch {} }
+}
+
+function buildGitDecorations(model, res) {
+  const decos = []
+  const maxLine = Math.max(1, model.getLineCount())
+  const clamp = (n) => Math.min(Math.max(1, n | 0), maxLine)
+  const pushRange = (kind, s, e) => {
+    const st = clamp(s), en = clamp(e)
+    if (en < st) return
+    const o = gitDecoStyle(kind)
+    decos.push({
+      range: new monaco.Range(st, 1, en, 1),
+      options: {
+        isWholeLine: true,
+        linesDecorationsClassName: o.gutter,
+        className: o.line,
+        overviewRuler: { color: o.color, position: monaco.editor.OverviewRulerLane.Left },
+        stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges
+      }
+    })
+  }
+  if (res && res.wholeFile) { pushRange('add', 1, maxLine); return decos }
+  for (const [s, e] of (res && res.added) || []) pushRange('add', s, e)
+  for (const [s, e] of (res && res.modified) || []) pushRange('mod', s, e)
+  for (const ln of (res && res.deleted) || []) {
+    const o = gitDecoStyle('del')
+    decos.push({
+      range: new monaco.Range(clamp(ln), 1, clamp(ln), 1),
+      options: {
+        isWholeLine: false,
+        linesDecorationsClassName: o.gutter,
+        overviewRuler: { color: o.color, position: monaco.editor.OverviewRulerLane.Left }
+      }
+    })
+  }
+  return decos
+}
+
+async function refreshGitDecorations(path, model) {
+  if (!editor || !monaco || !model) return
+  const gen = ++decoGen
+  const tab = state.fileTabs.find((t) => t.path === path)
+  if (!tab || tab.virtual) { clearGitDecorations(); return }
+  let res = null
+  try {
+    const t = activeTask()
+    res = await fsapi('fileDiff', { taskId: (t && t.id) || state.cardActive || '', path, text: model.getValue() })
+  } catch { res = null }
+  // 期间已切换文件/再次刷新则丢弃这次结果
+  if (gen !== decoGen || editor.getModel() !== model) return
+  if (!res || !res.isGit || res.skipped) { if (decoCollection) { try { decoCollection.clear() } catch {} } return }
+  if (!decoCollection) decoCollection = editor.createDecorationsCollection([])
+  decoCollection.set(buildGitDecorations(model, res))
+}
+
+function scheduleGitDecorations(path, model) {
+  if (decoTimer) clearTimeout(decoTimer)
+  decoTimer = setTimeout(() => { decoTimer = 0; refreshGitDecorations(path, model).catch(() => {}) }, 450)
+}
+
 // 图片 / HTML / Markdown / JSON 预览：复用 pane-file，用一个覆盖层呈现
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
 const HTML_EXT = new Set(['html', 'htm'])
@@ -422,6 +496,11 @@ async function ensureMonaco() {
     })
     registerNavigation()
     editor.addCommand(monaco.KeyCode.F12, () => { gotoAtCursor() })
+    // 编辑内容变化后（去抖）重算最左侧改动竖条
+    editor.onDidChangeModelContent(() => {
+      const model = editor.getModel()
+      if (model && state.activeFile) scheduleGitDecorations(state.activeFile, model)
+    })
     window.addEventListener('keydown', (e) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return
       if (e.key.toLowerCase() !== 's') return
@@ -545,10 +624,12 @@ export async function activate(path) {
   state.activeFile = path
   if (editor) {
     hidePreview()
+    clearGitDecorations()
     editor.updateOptions({ readOnly: !!(tab.virtual || tab.readOnly) })
     editor.setModel(entry.model)
     editor.layout()
     editor.focus()
+    if (!tab.virtual) refreshGitDecorations(path, entry.model).catch(() => {})
   }
   showFilePane()
   showSourceBar(tab, kind)
@@ -639,6 +720,7 @@ export async function saveActive() {
 }
 
 export function closeAllFiles(taskId) {
+  clearGitDecorations()
   for (const [, entry] of models) { try { entry.model.dispose() } catch {} }
   models.clear()
   hidePreview()

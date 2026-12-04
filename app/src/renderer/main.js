@@ -21,6 +21,7 @@ import { openFile, activate, closeFile, closeFiles, closeAllFiles, restoreForTas
 import { renderFileTree } from './workbench/fileTree.js'
 import { initTerminalView, attachTaskTerminal } from './workbench/terminal.js'
 import { initUpdate } from './update.js'
+import { initQuitConfirm } from './lib/quitconfirm.js'
 
 const ITEM_VIEW = { env: 'envs', skill: 'skills', mcp: 'mcp', model: 'models', provider: 'models' }
 const ITEM_ICON = { env: 'server', skill: 'file-text', mcp: 'plug', model: 'cpu', provider: 'server' }
@@ -539,6 +540,7 @@ async function boot() {
     initNotesView()
     initTerminalView()
     initUpdate()
+    initQuitConfirm()
     await initSideSplit()
     bindEvents()
 

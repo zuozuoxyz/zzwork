@@ -14,6 +14,7 @@ const CASE_FILES = [
   'files.mjs',
   'changes.mjs',
   'git-status.mjs',
+  'editor-gitdiff.mjs',
   'settings.mjs',
   'session-chat.mjs',
   'session-prompt.mjs',

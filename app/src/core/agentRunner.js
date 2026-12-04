@@ -678,6 +678,9 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
   // 真实 token 用量（result 帧携带），回合结束时回传给调用方用于统计
   let usage = null
   const handleLine = (line) => {
+    // 已收尾（看门狗中止 / 已完成 / 已失败）后不再处理残留的 stdout：否则被 kill 的子进程缓冲里
+    // 尚未读完的增量会继续回调 onDelta，落进渲染层把「已结束」的回合重新点亮成运行中。
+    if (finished) return
     line = line.trim(); if (!line) return
     let ev; try { ev = JSON.parse(line) } catch { onDelta(line + '\n'); return }
     if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) {
@@ -758,24 +761,35 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
       }
     } else if (ev.type === 'result') {
       if (ev.session_id) onMeta && onMeta(sidKey, ev.session_id)
+      lastAct = Date.now()
+      const text = ev.result || ''
+      const outTok = Number(ev.usage && ev.usage.output_tokens) || 0
+      // 计入缓存的输入量：某些网关把纯缓存命中的上下文放在 cache_read 里、input_tokens 只剩未缓存的一小点。
+      const inTok = (Number(ev.usage && ev.usage.input_tokens) || 0) +
+        (Number(ev.usage && ev.usage.cache_read_input_tokens) || 0) +
+        (Number(ev.usage && ev.usage.cache_creation_input_tokens) || 0)
+      // 后台任务完成等内部通知会让 claude 额外先吐一个「空 result」：无文本、输出 ≤1 且用量极小
+      // （不含完整系统提示词，input 仅几百）。若把它当作本回合结束就会提前关闭 stdin，紧接着真实
+      // 回合的写操作权限请求会报 “Stream closed”，本轮答复随之丢失（表现为「不回复用户」）。
+      // 真实 claude 回合至少携带完整系统提示词，输入量远大于此，据此区分内部通知。
+      const internalEcho = !text.trim() && outTok <= 1 && inTok < 2000
       if (ev.usage) {
         usage = usage || { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
         for (const k of Object.keys(usage)) usage[k] += Number(ev.usage[k]) || 0
       }
-      resultParts.push(ev.result || '')
-      resultCount++
-      lastAct = Date.now()
+      resultParts.push(text)
+      if (!internalEcho) resultCount++
       if (resultCount >= sentCount) {
         // 本轮（含运行中注入的追加回合）已全部完成，在此收尾，避免 close 时重复回调 onDone
         finish(null, resultParts.filter(Boolean).join('\n\n'))
       } else if (!graceTimer) {
-        // 还有注入帧未产出对应 result：通常是「注入的下一回合尚未开始」。若该 CLI 把注入并入当前
-        // 回合、不再产出新的 result，则在宽限期内无任何新输出时兜底收尾，避免一直挂起等不到 result。
+        // 还有真实 result 未到（注入帧尚未开始，或当前只是内部通知的空 result）：给一个宽限期，
+        // 期间若出现任何新的模型输出会 clearGrace() 取消兜底。真正静默到宽限期才收尾，避免一直挂起。
         graceTimer = setTimeout(() => {
           graceTimer = null
           if (finished) return
           finish(null, resultParts.filter(Boolean).join('\n\n'))
-        }, 10000)
+        }, internalEcho ? 30000 : 10000)
       }
     }
   }
@@ -830,6 +844,9 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
   const idleMs = turnIdleMs()
   wd = setInterval(() => {
     if (finished) { try { clearInterval(wd) } catch {} return }
+    // 正在等待用户回答 AskUserQuestion：此时本就不该有模型输出（进程在等 control_response），
+    // 不能当作网关卡死中止；同时刷新计时，用户回答后重新给满一个 idle 窗口，避免刚回答就立刻超时。
+    if (askInputs.size > 0) { lastAct = Date.now(); return }
     if (Date.now() - lastAct >= idleMs) {
       try { killTree(child) } catch {}
       finish(idleAbortReason(idleMs))
@@ -848,6 +865,8 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
     answer: (requestId, answers) => {
       const orig = askInputs.get(requestId) || {}
       askInputs.delete(requestId)
+      // 用户回答后重新计时，给模型一个完整的 idle 窗口来回应（回答前一直不算卡死，回答后也不该立刻超时）
+      lastAct = Date.now()
       if (answers == null) writeControl(requestId, { behavior: 'deny', message: '用户取消了该提问', interrupt: false })
       else writeControl(requestId, { behavior: 'allow', updatedInput: { ...orig, answers } })
     }

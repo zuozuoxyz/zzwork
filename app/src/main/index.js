@@ -1,7 +1,8 @@
-const { app, BrowserWindow, shell, protocol } = require('electron')
+const { app, BrowserWindow, shell, protocol, ipcMain } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { registerAll } = require('./ipc')
+const lifecycle = require('./lifecycle')
 
 // HTML 预览：任务内文件经自定义标准协议加载，相对资源（css/js/图片）可正常解析
 protocol.registerSchemesAsPrivileged([
@@ -59,10 +60,22 @@ if (!app.requestSingleInstanceLock()) {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
-        spellcheck: false
+        spellcheck: false,
+        backgroundThrottling: false
       }
     })
     win.once('ready-to-show', () => win.show())
+    // 点系统关闭按钮 / Alt+F4 时先拦下，交给渲染层弹「应用内确认框」，确认后才真正关闭。
+    // 已放行（allowQuit）时不拦截，正常走 closed → window-all-closed → app.quit()。
+    win.on('close', (e) => {
+      if (lifecycle.isAllowed()) return
+      e.preventDefault()
+      let running = false
+      try {
+        running = require('./services/chat').hasActiveRuns() || require('./services/terminal').hasActive()
+      } catch {}
+      if (win && !win.isDestroyed()) win.webContents.send('zz:app:quit-request', { running })
+    })
     win.once('closed', () => {
       try { require('./services/terminal').killAll() } catch {}
       win = null
@@ -88,6 +101,13 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     registerAll(require('electron').ipcMain, () => win)
+    // 渲染层确认退出：放行关闭拦截并真正关闭窗口；取消时什么也不做（窗口保持打开）
+    ipcMain.handle('zz:app:quit-confirm', () => {
+      lifecycle.allowQuit()
+      if (win && !win.isDestroyed()) win.close()
+      return true
+    })
+    ipcMain.handle('zz:app:quit-cancel', () => true)
     createWindow()
     // 看板中被强制退出而中断的「进行中」卡片，启动后自动续跑
     try {

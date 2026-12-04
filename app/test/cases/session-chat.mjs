@@ -425,6 +425,59 @@ export default [
     }
   },
   {
+    name: '大图发给模型前自动缩到长边 ≤1568（避免网关对大图空回复/卡住）',
+    async run(app) {
+      const name = '大图缩放任务'
+      const t = await bindTask(app, name, { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, name)
+      await openAiTab(app)
+      // 在输入框粘贴一张 2806×1854 的大图（模拟真实大截图）
+      await app.call(async () => {
+        const c = document.createElement('canvas'); c.width = 2806; c.height = 1854
+        const g = c.getContext('2d'); g.fillStyle = '#5b8'; g.fillRect(0, 0, 2806, 1854)
+        const blob = await new Promise((r) => c.toBlob(r, 'image/png'))
+        const dt = new DataTransfer(); dt.items.add(new File([blob], 'big.png', { type: 'image/png' }))
+        const ev = new Event('paste', { bubbles: true, cancelable: true })
+        Object.defineProperty(ev, 'clipboardData', { value: dt })
+        document.querySelector('#chatInput').dispatchEvent(ev)
+        return true
+      })
+      await app.waitFor(`document.querySelectorAll('#chatAttach.on .attchip img').length >= 1`, 8000, '大图附件芯片出现')
+      await app.click('#chatSend')
+      // fake-claude 会把实际收到的图片尺寸回报为 [DIM:WxH:image/jpeg]
+      await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>/\\[DIM:\\d+x\\d+:image\\/jpeg\\]/.test(b.textContent))`, 20000, '模型收到缩放后的图片')
+      const txt = await app.call(() => { const b = [...document.querySelectorAll('.msg.a .abody')].find((x) => /\[DIM:/.test(x.textContent)); return b ? b.textContent : '' })
+      const m = /\[DIM:(\d+)x(\d+):/.exec(txt)
+      assert.ok(m, '应有尺寸回报：' + txt)
+      assert.ok(Math.max(+m[1], +m[2]) <= 1568, '长边应缩到 ≤1568，实际 ' + m[1] + 'x' + m[2])
+      await bindTask(app, name, { agent_id: 'builtin' })
+    }
+  },
+  {
+    name: '空回复兜底：带图片但模型返回空内容时给出可读提示',
+    async run(app) {
+      const name = '空回复兜底任务'
+      const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
+      const t = await bindTask(app, name, { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, name)
+      await openAiTab(app)
+      const init = await app.invoke('chat', 'init', { taskId: t.id })
+      const sent = await app.invoke('chat', 'send', {
+        taskId: t.id, sessionId: init.session.id, text: '[[EMPTY]]看一下这张图',
+        attachments: [{ name: 'a.png', mime: 'image/png', dataUrl: PNG, thumb: PNG }]
+      })
+      await app.waitFor(`(async () => {
+        const r = await window.zzwork.invoke('store', 'runs.get', { id: ${JSON.stringify(sent.runId)} })
+        return !!(r && r.status !== 'running')
+      })()`, 30000, '运行结束')
+      const msgs = await messagesOf(app, t.id)
+      const last = [...msgs].reverse().find((m) => m.role === 'assistant' && m.kind === 'text')
+      assert.ok(last, '应有助手消息')
+      assert.ok(/模型未返回文字内容/.test(String(last.content)) && /带图片/.test(String(last.content)), '空回复应给出可读提示：' + (last && last.content))
+      await bindTask(app, name, { agent_id: 'builtin' })
+    }
+  },
+  {
     name: '后台 Shell 面板：默认折叠、展开查看、全部停止',
     async run(app) {
       const name = '后台Shell任务'
@@ -994,6 +1047,54 @@ export default [
         assert.ok(bSessions.some((s) => s.kind === 'ask'), '目标任务应创建隐藏 ask 会话')
         const initB = await app.invoke('chat', 'init', { taskId: b.id })
         assert.ok((initB.sessions || []).every((s) => s.kind !== 'ask'), 'init 不应暴露 ask 会话')
+      } finally {
+        await server.close()
+        try { if (a) await app.store('tasks.delete', { id: a.id }) } catch {}
+        try { if (b) await app.store('tasks.delete', { id: b.id }) } catch {}
+        try { await app.store('providers.delete', { id: setup.pid }) } catch {}
+      }
+    }
+  },
+  {
+    // 回归：模型偶尔把 @@ASK 写成「多一个 }」且问题里含 {…} 花括号（public-report 实测），
+    // 旧解析器直接 JSON.parse 会失败并被静默丢弃 → 跨任务询问被吞、对方收不到、本轮直接结束。
+    // 修复后应按括号配平恢复出合法对象，照常询问并接续作答。
+    name: '跨任务询问：@@ASK 标记多一个 } 且含花括号时仍能解析并作答',
+    async run(app) {
+      const server = await startFakeAI({
+        delay: 20,
+        respond(parsed) {
+          const msgs = (parsed && parsed.messages) || []
+          const sys = String((msgs[0] && msgs[0].content) || '')
+          const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
+          const lu = lastUser ? String(lastUser.content || '') : ''
+          if (sys.includes('当前任务「资料库M2」')) return ['关键配置：答案是42。']
+          if (lu.includes('跨任务询问结果')) return ['根据资料库M2，答案是42。']
+          // 故意：对象后多写一个 }（…"}}@@），且 q 里含 {值} 花括号
+          return ['我需要确认一下：@@ASK{"task":"资料库M2","q":"关键配置{值}是什么？"}}@@']
+        }
+      })
+      const setup = await setupProviderModel(app, { url: server.url, name: '畸形标记提供方' })
+      let a = null
+      let b = null
+      try {
+        a = await createTaskUI(app, { name: '问询方M', type: 'work' })
+        b = await createTaskUI(app, { name: '资料库M2', type: 'work' })
+        await app.store('tasks.update', { id: a.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
+        await app.store('tasks.update', { id: b.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
+        const init = await app.invoke('chat', 'init', { taskId: a.id })
+        const sent = await app.invoke('chat', 'send', { taskId: a.id, sessionId: init.session.id, text: '请告诉我关键配置' })
+        await app.waitFor(`(async () => {
+          const r = await window.zzwork.invoke('store', 'runs.get', { id: ${JSON.stringify(sent.runId)} })
+          return !!(r && r.status !== 'running')
+        })()`, 30000, '问询方运行结束')
+        const msgs = await app.store('messages.list', { taskId: a.id })
+        const last = [...msgs].reverse().find((m) => m.role === 'assistant')
+        assert.ok(last, '应有助手回复')
+        assert.ok(String(last.content).includes('答案是42'), '畸形标记也应触发跨任务询问并接续作答：' + last.content)
+        assert.ok(!String(last.content).includes('@@ASK'), '协议标记不应进入对话内容：' + last.content)
+        const bSessions = await app.store('sessions.list', { taskId: b.id })
+        assert.ok(bSessions.some((s) => s.kind === 'ask'), '目标任务应创建隐藏 ask 会话（说明真的问到了）')
       } finally {
         await server.close()
         try { if (a) await app.store('tasks.delete', { id: a.id }) } catch {}

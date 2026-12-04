@@ -17,6 +17,8 @@ let messages = []
 let msgEls = []
 let running = false
 let runId = null
+// 已结束（done）的 runId：丢弃收尾后才到达的迟到增量，避免把已结束的回合重新点亮成运行中
+const finishedRunIds = new Set()
 let orchestrateActive = false
 let allowDelta = true
 let mention = { open: false, items: [], idx: 0, start: 0, end: 0, dir: '', mode: 'root', currentKey: '', truncated: false }
@@ -112,6 +114,31 @@ function makeThumb(dataUrl, max) {
     } catch { resolve(dataUrl) }
   })
 }
+// 发给模型用的图片：超大截图（如 2806×1854）会让网关/模型处理失败（返回空或卡住），
+// 这里把长边限制到 maxEdge 并转 JPEG，保持在模型能稳定接受的尺寸；已经足够小的图原样返回。
+const MODEL_IMG_MAX_EDGE = 1568
+function makeScaled(dataUrl, maxEdge, quality) {
+  return new Promise((resolve) => {
+    try {
+      const img = new Image()
+      img.onload = () => {
+        try {
+          const long = Math.max(img.width, img.height || 1)
+          if (long <= maxEdge) { resolve(dataUrl); return }
+          const scale = maxEdge / long
+          const w = Math.max(1, Math.round(img.width * scale))
+          const h = Math.max(1, Math.round((img.height || img.width) * scale))
+          const c = document.createElement('canvas')
+          c.width = w; c.height = h
+          c.getContext('2d').drawImage(img, 0, 0, w, h)
+          resolve(c.toDataURL('image/jpeg', quality || 0.85))
+        } catch { resolve(dataUrl) }
+      }
+      img.onerror = () => resolve(dataUrl)
+      img.src = dataUrl
+    } catch { resolve(dataUrl) }
+  })
+}
 // 把粘贴/拖入的文件构建为附件对象（校验类型与大小）；失败返回 null
 export async function buildImageAttachment(file) {
   if (!ATT_MIMES.has(file.type)) { toast('仅支持 png/jpeg/webp/gif', 'warn'); return null }
@@ -119,9 +146,11 @@ export async function buildImageAttachment(file) {
   let dataUrl = ''
   try { dataUrl = await readAsDataUrl(file) } catch { toast('读取图片失败', 'err'); return null }
   const thumb = await makeThumb(dataUrl, 320)
+  // sendDataUrl：发给模型（必要时缩到长边 ≤1568），dataUrl 仍保留原图用于落盘/预览/放大
+  const sendDataUrl = await makeScaled(dataUrl, MODEL_IMG_MAX_EDGE, 0.85)
   return {
     id: 'att-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
-    name: file.name || '粘贴图片', mime: file.type, dataUrl, thumb: thumb || dataUrl, size: file.size
+    name: file.name || '粘贴图片', mime: file.type, dataUrl, sendDataUrl, thumb: thumb || dataUrl, size: file.size
   }
 }
 // 从剪贴板事件里取出图片文件（兼容仅 files、没有 items 的来源）
@@ -1144,7 +1173,7 @@ function scrollBottom(force) {
 async function send() {
   const input = $('#chatInput')
   const text = input.value.trim()
-  const atts = pendingAttachments.map(({ name, mime, dataUrl, thumb, size }) => ({ name, mime, dataUrl, thumb, size }))
+  const atts = pendingAttachments.map(({ name, mime, dataUrl, sendDataUrl, thumb, size }) => ({ name, mime, dataUrl, sendDataUrl, thumb, size }))
   if ((!text && !atts.length) || !taskId) return
   if (info && isArchived(info.task)) return
   input.value = ''
@@ -1252,6 +1281,10 @@ async function deleteChatSession(sid, session) {
 export function handleEvent(ev) {
   if (!ev || ev.taskId !== taskId) return
   if (ev.sessionId && sessionId && ev.sessionId !== sessionId) return
+  // 收尾（done）后迟到的实时增量：直接丢弃，避免把已结束的回合重新点亮成运行中、并留下「工作中」气泡。
+  // 注意幂等顺序：必须在下面的 `if (ev.runId && !runId) runId = ev.runId` 之前判断，否则 runId 会被复活。
+  if (ev.runId && finishedRunIds.has(ev.runId)
+    && (ev.type === 'delta' || ev.type === 'step' || ev.type === 'thinking' || ev.type === 'plan')) return
   if (ev.runId && !runId) runId = ev.runId
   const type = ev.type
   if (type === 'featuremap') { emit('featuremap-updated', { taskId: ev.taskId, map: ev.map }); return }
@@ -1394,6 +1427,10 @@ export function handleEvent(ev) {
   if (type === 'done') {
     cancelStreamRender()
     const wasOrchestrate = orchestrateActive
+    if (ev.runId || runId) {
+      if (finishedRunIds.size > 200) finishedRunIds.clear()
+      finishedRunIds.add(ev.runId || runId)
+    }
     running = false
     runId = null
     orchestrateActive = false
@@ -1407,6 +1444,8 @@ export function handleEvent(ev) {
     }
     const last = messages[messages.length - 1]
     if (ev.error) {
+      // 先把本轮的流式气泡定格（工具置完成、收起思考），否则看门狗/报错中止后气泡仍停在「工作中」
+      if (last && last.stream) { last.stream = false; closeStreamMsg(last, {}); rerenderLast() }
       const from = messages.length
       messages.push({ role: 'assistant', kind: 'error', content: '出错：' + ev.error, meta: {} })
       renderNew(from)

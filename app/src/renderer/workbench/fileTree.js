@@ -68,72 +68,90 @@ export async function renderFileTree(container, opts = {}) {
   container.__ftRoot = root || ''
   if (!root) {
     lastTaskPath = ''
+    container.__builtRoot = ''
+    container.__git = null
+    container.__gitRoot = ''
     container.innerHTML = `<div class="empty" style="padding:10px 8px;font-size:11px">选择任务后显示文件</div>`
     return
   }
-  // 同一任务重渲染（刷新/新建/重命名）保留滚动位置；切任务归零
-  const prevScroll = (root === lastTaskPath && container.querySelector('#ftreeBody')?.scrollTop) || 0
-  lastTaskPath = root
-  container.innerHTML = `
-    <div class="treebar">
-      <button class="ib" id="ftNewFile" title="新建文件"><i data-lucide="file-plus" style="width:13px;height:13px"></i></button>
-      <button class="ib" id="ftNewDir" title="新建文件夹"><i data-lucide="folder-plus" style="width:13px;height:13px"></i></button>
-      <button class="ib" id="ftRefresh" title="刷新"><i data-lucide="rotate-cw" style="width:12px;height:12px"></i></button>
-      <button class="ib" id="ftReveal" title="在资源管理器中显示"><i data-lucide="external-link" style="width:12px;height:12px"></i></button>
-      <span class="root">${esc(basename(root))}</span>
-    </div>
-    <div class="ftree" id="ftreeBody"></div>`
-  refreshIcons()
+  // 同一根目录且树已建好时复用外层（工具条 + 事件），只原子替换树体：避免移出/重命名后出现「空窗」导致后续操作点不到行
+  const canReuse = container.__builtRoot === root && !!container.querySelector('#ftreeBody')
+  const prevScroll = canReuse ? (container.querySelector('#ftreeBody')?.scrollTop || 0) : 0
+  if (!canReuse) {
+    lastTaskPath = root
+    container.innerHTML = `
+      <div class="treebar">
+        <button class="ib" id="ftNewFile" title="新建文件"><i data-lucide="file-plus" style="width:13px;height:13px"></i></button>
+        <button class="ib" id="ftNewDir" title="新建文件夹"><i data-lucide="folder-plus" style="width:13px;height:13px"></i></button>
+        <button class="ib" id="ftRefresh" title="刷新"><i data-lucide="rotate-cw" style="width:12px;height:12px"></i></button>
+        <button class="ib" id="ftReveal" title="在资源管理器中显示"><i data-lucide="external-link" style="width:12px;height:12px"></i></button>
+        <span class="root">${esc(basename(root))}</span>
+      </div>
+      <div class="ftree" id="ftreeBody"></div>`
+    refreshIcons()
 
-  container.querySelector('#ftNewFile').addEventListener('click', () => newEntry(root, false, container))
-  container.querySelector('#ftNewDir').addEventListener('click', () => newEntry(root, true, container))
-  container.querySelector('#ftRefresh').addEventListener('click', () => renderFileTree(container, container.__ftOpts))
-  container.querySelector('#ftReveal').addEventListener('click', () => fsapi('reveal', { path: root }).catch((e) => toast(e.message, 'err')))
+    container.querySelector('#ftNewFile').addEventListener('click', () => newEntry(root, false, container))
+    container.querySelector('#ftNewDir').addEventListener('click', () => newEntry(root, true, container))
+    container.querySelector('#ftRefresh').addEventListener('click', () => renderFileTree(container, container.__ftOpts))
+    container.querySelector('#ftReveal').addEventListener('click', () => fsapi('reveal', { path: root }).catch((e) => toast(e.message, 'err')))
 
-  const body = container.querySelector('#ftreeBody')
-  body.addEventListener('contextmenu', (e) => {
-    if (e.target.closest('.fr')) return
-    e.preventDefault()
-    e.stopPropagation()
-    showContextMenu(e.clientX, e.clientY, [
-      { label: '新建文件', icon: 'file-plus', action: () => newEntry(root, false, container) },
-      { label: '新建文件夹', icon: 'folder-plus', action: () => newEntry(root, true, container) },
-      { sep: true },
-      { label: '刷新', icon: 'rotate-cw', action: () => renderFileTree(container, container.__ftOpts) },
-      { label: '在资源管理器中显示', icon: 'external-link', action: () => fsapi('reveal', { path: root }).catch((err) => toast(err.message, 'err')) }
-    ])
-  })
+    const body = container.querySelector('#ftreeBody')
+    body.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('.fr')) return
+      e.preventDefault()
+      e.stopPropagation()
+      showContextMenu(e.clientX, e.clientY, [
+        { label: '新建文件', icon: 'file-plus', action: () => newEntry(root, false, container) },
+        { label: '新建文件夹', icon: 'folder-plus', action: () => newEntry(root, true, container) },
+        { sep: true },
+        { label: '刷新', icon: 'rotate-cw', action: () => renderFileTree(container, container.__ftOpts) },
+        { label: '在资源管理器中显示', icon: 'external-link', action: () => fsapi('reveal', { path: root }).catch((err) => toast(err.message, 'err')) }
+      ])
+    })
 
-  // 拖到树空白处 = 移到任务根目录
-  body.addEventListener('dragover', (e) => {
-    if (!dragFile || e.target.closest('.fr')) return
-    if (!validDrop(root)) return
-    e.preventDefault()
-    try { e.dataTransfer.dropEffect = 'move' } catch {}
-    body.classList.add('drop-root')
-  })
-  body.addEventListener('dragleave', (e) => {
-    if (e.target === body) body.classList.remove('drop-root')
-  })
-  body.addEventListener('drop', async (e) => {
-    if (e.target.closest('.fr')) return
-    e.preventDefault()
-    body.classList.remove('drop-root')
-    await moveEntry(root, container)
-  })
+    // 拖到树空白处 = 移到任务根目录
+    body.addEventListener('dragover', (e) => {
+      if (!dragFile || e.target.closest('.fr')) return
+      if (!validDrop(root)) return
+      e.preventDefault()
+      try { e.dataTransfer.dropEffect = 'move' } catch {}
+      body.classList.add('drop-root')
+    })
+    body.addEventListener('dragleave', (e) => {
+      if (e.target === body) body.classList.remove('drop-root')
+    })
+    body.addEventListener('drop', async (e) => {
+      if (e.target.closest('.fr')) return
+      e.preventDefault()
+      body.classList.remove('drop-root')
+      await moveEntry(root, container)
+    })
 
-  await loadGitStatus(container, root, task)
+    container.__builtRoot = root
+    container.__git = null
+    container.__gitRoot = ''
+  }
+
+  // 先出树（不阻塞），git 改动状态随后异步加载并原子重绘装饰
   await rebuild(container, root)
   const nb = container.querySelector('#ftreeBody')
   if (nb && prevScroll) nb.scrollTop = prevScroll
+  loadGitStatus(container, root, task)
+    .then(() => {
+      if (container.__ftRoot !== root || !container.isConnected || !container.querySelector('#ftreeBody')) return
+      return rebuild(container, root)
+    })
+    .catch(() => {})
 }
 
 async function rebuild(container, root) {
   const body = container.querySelector('#ftreeBody')
   if (!body) return
   const scroll = body.scrollTop
-  body.innerHTML = ''
-  await buildTree(body, container, root, 0)
+  // 在脱离文档的临时容器里建好再一次性替换，避免出现空树窗口
+  const fresh = document.createElement('div')
+  await buildTree(fresh, container, root, 0)
+  body.replaceChildren(...fresh.childNodes)
   body.scrollTop = scroll
   refreshIcons()
   markActive(container)
@@ -356,10 +374,10 @@ function statusInfo(code) {
   return { letter: 'M', color: '#e2c08d', title: '已修改' }
 }
 
-// 拉取任务目录（root）的 git 状态，构建「绝对路径 → 状态」与「含改动的目录集合」存到 container.__git
+// 拉取任务目录（root）内（含子目录仓库）的 git 状态，构建「绝对路径 → 状态」与「含改动的目录集合」存到 container.__git
 async function loadGitStatus(container, root, task) {
   let res = { isGit: false, entries: [] }
-  try { res = await fsapi('gitStatus', { path: root, taskId: task && task.id }) } catch {}
+  try { res = await fsapi('gitStatusTree', { path: root, taskId: task && task.id }) } catch {}
   const files = new Map()
   const dirs = new Set()
   const nr = normSlash(root)
@@ -378,7 +396,9 @@ async function loadGitStatus(container, root, task) {
       }
     }
   }
+  if (container.__ftRoot !== root) return   // 期间已切到别的任务/根目录，丢弃这次结果
   container.__git = { files, dirs }
+  container.__gitRoot = root
 }
 
 async function newEntry(dirPath, isDir, container) {

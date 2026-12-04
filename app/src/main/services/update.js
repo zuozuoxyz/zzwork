@@ -157,7 +157,8 @@ async function installWin(setup) {
     return false
   }
   // 先让安装窗口弹出，再退出以释放文件锁；避免「应用关了但安装器还没起来」的观感
-  setTimeout(() => { try { app.quit() } catch {} }, 1200)
+  // 更新重启不弹退出确认，直接放行关闭拦截
+  setTimeout(() => { try { require('../lifecycle').allowQuit(); app.quit() } catch {} }, 1200)
   return true
 }
 

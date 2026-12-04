@@ -141,7 +141,9 @@ async function persistAttachments({ task, attachments }) {
         await fs.promises.mkdir(path.dirname(target), { recursive: true })
         await fs.promises.writeFile(target, buf)
       }
-      out.push({ name, path: target, rel: '.zzwork/uploads/' + name, mime: d.mime, size: buf.length, thumb: safeThumb(a.thumb), dataUrl: a.dataUrl })
+      // 落盘写原图（供预览/放大）；传给模型的 dataUrl 用缩好的 sendDataUrl（若有），
+      // 避免超大截图让网关/模型处理失败（返回空/卡住）。
+      out.push({ name, path: target, rel: '.zzwork/uploads/' + name, mime: d.mime, size: buf.length, thumb: safeThumb(a.thumb), dataUrl: a.sendDataUrl || a.dataUrl })
     } catch { /* 单张失败不影响其余 */ }
   }
   return out
@@ -1117,7 +1119,37 @@ function buildUserContent(text, attachments, type) {
 // 隐藏常驻会话（kind='ask'）里只读问答，再把答案接续回当前 run，继续作答。
 const ASK_MAX_ROUNDS = 4
 const ASK_MAX_DEPTH = 1
-const ASK_MARKER_RE = /@@ASK\s*(\{[\s\S]*?\})@@/g
+// 只锚定开头的 `{`、截到 `@@` 为止；具体对象边界交给 extractJsonObject 按括号配平切出。
+// 不能再用 `(\{[\s\S]*?\})@@`：模型实测会多写一个 `}`（`…"}}@@`），lazy 捕获会把多余的那个也带进来导致 JSON.parse 失败。
+const ASK_MARKER_RE = /@@ASK\s*(\{[\s\S]*?)@@/g
+
+// 从「含 JSON 对象」的片段里取出首个括号配平的完整对象（字符串字面量感知）。
+// 应对模型偶尔在对象后多写 `}`、或问题正文里含 {session}/{run_id} 这类花括号：
+// 直接 JSON.parse 会报错并被静默丢弃（曾导致跨任务 @@ASK 被吞、对方任务收不到问题）。
+function extractJsonObject(seg) {
+  const s = String(seg || '')
+  const start = s.indexOf('{')
+  if (start < 0) return null
+  let depth = 0, inStr = false, esc = false
+  for (let i = start; i < s.length; i++) {
+    const c = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === '\\') esc = true
+      else if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') inStr = true
+    else if (c === '{') depth++
+    else if (c === '}' && --depth === 0) return s.slice(start, i + 1)
+  }
+  return null
+}
+function parseMarkerJson(seg) {
+  const raw = extractJsonObject(seg)
+  if (raw == null) return null
+  try { return JSON.parse(raw) } catch { return null }
+}
 
 function parseAskMarkers(text) {
   const out = []
@@ -1125,10 +1157,8 @@ function parseAskMarkers(text) {
   ASK_MARKER_RE.lastIndex = 0
   let m
   while ((m = ASK_MARKER_RE.exec(s)) !== null) {
-    try {
-      const o = JSON.parse(m[1])
-      if (o && (o.task != null || o.q != null)) out.push({ task: String(o.task || '').trim(), q: String(o.q || '').trim() })
-    } catch {}
+    const o = parseMarkerJson(m[1])
+    if (o && (o.task != null || o.q != null)) out.push({ task: String(o.task || '').trim(), q: String(o.q || '').trim() })
   }
   return out
 }
@@ -1311,14 +1341,14 @@ function formatAskAnswers(answers) {
 
 // ── llmwiki 检索（@@WIKI 协议）──
 // 任务在需要笔记知识时输出 @@WIKI{"q":"..."}@@，主进程对笔记做只读检索并把相关片段补回，继续作答。
-const WIKI_MARKER_RE = /@@WIKI\s*(\{[\s\S]*?\})@@/g
+const WIKI_MARKER_RE = /@@WIKI\s*(\{[\s\S]*?)@@/g
 function parseWikiMarkers(text) {
   const out = []
   const s = String(text || '')
   WIKI_MARKER_RE.lastIndex = 0
   let m
   while ((m = WIKI_MARKER_RE.exec(s)) !== null) {
-    try { const o = JSON.parse(m[1]); if (o && o.q != null) out.push({ q: String(o.q).trim() }) } catch {}
+    const o = parseMarkerJson(m[1]); if (o && o.q != null) out.push({ q: String(o.q).trim() })
   }
   return out
 }
@@ -1335,19 +1365,17 @@ function formatWikiResults(results) {
 
 // ── 写笔记（@@NOTE 协议）──
 // 任务不能直接写笔记目录（沙箱之外）：输出 @@NOTE，由主进程落盘到笔记库并记录到其隐藏会话。
-const NOTE_MARKER_RE = /@@NOTE\s*(\{[\s\S]*?\})@@/g
+const NOTE_MARKER_RE = /@@NOTE\s*(\{[\s\S]*?)@@/g
 function parseNoteMarkers(text) {
   const out = []
   const s = String(text || '')
   NOTE_MARKER_RE.lastIndex = 0
   let m
   while ((m = NOTE_MARKER_RE.exec(s)) !== null) {
-    try {
-      const o = JSON.parse(m[1])
-      if (o && o.title != null) {
-        out.push({ op: String(o.op || 'create'), title: String(o.title), content: String(o.content == null ? '' : o.content) })
-      }
-    } catch {}
+    const o = parseMarkerJson(m[1])
+    if (o && o.title != null) {
+      out.push({ op: String(o.op || 'create'), title: String(o.title), content: String(o.content == null ? '' : o.content) })
+    }
   }
   return out
 }
@@ -1362,19 +1390,17 @@ function formatNoteResults(results) {
 // ── 建议写笔记（@@NOTESUGGEST 协议）──
 // 其他任务无权决定如何改笔记：只能把内容「建议」给笔记智能体（笔记库的隐藏会话），
 // 由笔记智能体自行判断是否/如何更新（新建/追加/覆盖/不记录）。
-const NOTE_SUGGEST_RE = /@@NOTESUGGEST\s*(\{[\s\S]*?\})@@/g
+const NOTE_SUGGEST_RE = /@@NOTESUGGEST\s*(\{[\s\S]*?)@@/g
 function parseNoteSuggestMarkers(text) {
   const out = []
   const s = String(text || '')
   NOTE_SUGGEST_RE.lastIndex = 0
   let m
   while ((m = NOTE_SUGGEST_RE.exec(s)) !== null) {
-    try {
-      const o = JSON.parse(m[1])
-      if (o && (o.title != null || o.content != null)) {
-        out.push({ title: String(o.title || ''), content: String(o.content == null ? '' : o.content) })
-      }
-    } catch {}
+    const o = parseMarkerJson(m[1])
+    if (o && (o.title != null || o.content != null)) {
+      out.push({ title: String(o.title || ''), content: String(o.content == null ? '' : o.content) })
+    }
   }
   return out
 }
@@ -2056,6 +2082,12 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
       const freshSession = S.getSession(session.id) || session
       return runCli({ runId, task, session: freshSession, agent, changes: ch, prompt, env, turnStartP, attachments, depth, retriedOverflow: true })
     }
+    // 空回复兜底：模型/网关偶发对带图片的请求不返回任何文字（既非报错也非正常答复），
+    // 界面会呈现一个空白助手气泡，看起来像「AI 没回复」。这里显式给出可读提示，避免困惑。
+    const sentImages = (attachments || []).filter((a) => a && (/^image\//i.test(String(a.mime || '')) || /^data:image\//i.test(String(a.dataUrl || '')))).length
+    if (!content.trim() && sentImages > 0) {
+      content = `（模型未返回文字内容）本轮带图片但模型没有给出回复，可能是图片内容或模型网关异常。可重试一次；若仍无响应，试试更小的图片，或换用支持视觉的模型。`
+    }
     const fin = turnLog.finish()
     const failHint = cliFailureHint(agent, content, cli && cli.model)
     if (failHint) {
@@ -2401,6 +2433,72 @@ async function doRefreshGroupBrief(groupId) {
   return { ok: true, brief, brief_at: at }
 }
 
+// 看板卡片：用户未填名称（仍是占位名）时，执行完成后用模型根据需求与结果生成一句话名称
+const PLACEHOLDER_NAMES = new Set(['未命名卡片', '未命名任务'])
+const autoNameJobs = new Map()
+
+function isPlaceholderName(name) {
+  return PLACEHOLDER_NAMES.has(String(name || '').trim())
+}
+
+// 触发点：卡片本轮作答成功结束时由 board.js 调用；失败静默，绝不打扰用户
+function autoNameBoardTask(taskId) {
+  const running = autoNameJobs.get(taskId)
+  if (running) return running
+  const S = getStore()
+  const task = S.getTask(taskId)
+  if (!task || (task.scope || 'long') !== 'board') return Promise.resolve({ ok: false })
+  if (!isPlaceholderName(task.name)) return Promise.resolve({ ok: false, reason: 'has-name' })
+  const p = doAutoNameBoardTask(taskId).finally(() => autoNameJobs.delete(taskId))
+  autoNameJobs.set(taskId, p)
+  return p
+}
+
+async function doAutoNameBoardTask(taskId) {
+  const S = getStore()
+  const task = S.getTask(taskId)
+  if (!task || !isPlaceholderName(task.name)) return { ok: false }
+  const meta = parseMeta(task.meta)
+  const content = String(meta.content || '').trim()
+  const msgs = S.listMessages(taskId).filter((m) => (m.kind || 'text') === 'text' && m.content)
+  const firstUser = msgs.find((m) => m.role === 'user')
+  const lastAi = [...msgs].reverse().find((m) => m.role === 'assistant')
+  const req = content || (firstUser && String(firstUser.content || '')) || ''
+  const result = lastAi ? String(lastAi.content || '').slice(0, 1500) : ''
+  const source = [
+    req ? `用户需求：\n${String(req).slice(0, 2000)}` : '',
+    result ? `执行结果（节选）：\n${result}` : ''
+  ].filter(Boolean).join('\n\n')
+  if (!source) return { ok: false }
+  // 优先沿用该卡片执行时用的模型（board.start 会把配置模型写入 task.model_id），无则回退默认
+  const model = (task.model_id && S.listModels().find((m) => m.id === task.model_id)) || pickDefaultModel(S)
+  const key = keyOf(S, model)
+  if (!model || !key) return { ok: false }
+  let acc = ''
+  try {
+    await chatStream(modelLike(S, model), key, [{ role: 'user', content: source }],
+      '你是任务命名器。根据「用户需求」与「执行结果」，用不超过 16 个汉字给这个任务起一个具体、准确的名字。' +
+      '要求：只输出名字本身，不要解释、不要引号、不要书名号、不要以标点结尾。',
+      (d) => { acc += d })
+  } catch { return { ok: false } }
+  const name = cleanTaskName(acc)
+  if (!name) return { ok: false }
+  // 生成期间用户可能已手动命名，二次确认后再生效
+  const fresh = S.getTask(taskId)
+  if (!fresh || !isPlaceholderName(fresh.name)) return { ok: false }
+  S.updateTask(taskId, { name })
+  post({ taskId, type: 'taskRenamed', name })
+  return { ok: true, name }
+}
+
+function cleanTaskName(raw) {
+  let s = String(raw || '').replace(/\s+/g, ' ').trim()
+  s = s.replace(/^(任务名称|任务名|名称)[：:]\s*/, '')
+  s = s.replace(/^["'「『“”‘’]+|["'」』“”‘’]+$/g, '').trim()
+  s = s.replace(/[。．.，,；;：:！!？?、]+$/g, '').trim()
+  return s.slice(0, 30)
+}
+
 // ---------- 子代理 / 编排 ----------
 
 async function spawnSubagent(p) {
@@ -2602,6 +2700,11 @@ module.exports = {
   orchestrate,
   askRemote,
   listAwaiting,
+  // 是否有尚未结束的 AI 回合（供退出确认提示「仍有正在运行的任务」）
+  hasActiveRuns() {
+    for (const e of runs.values()) if (e && !e.aborted) return true
+    return false
+  },
   // 供 featuremap 等辅助服务复用（避免重复实现模型/事件逻辑）
   post,
   auxStart,
@@ -2609,6 +2712,7 @@ module.exports = {
   modelLike,
   pickDefaultModel,
   extractJson,
+  autoNameBoardTask,
   register(ipcMain, winGetter) {
     getWin = winGetter
     ipcMain.handle('zz:chat:init', (_e, p) => init(p.taskId, p.sessionId))

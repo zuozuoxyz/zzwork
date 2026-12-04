@@ -219,6 +219,12 @@ function killAll() {
   for (const id of [...terms.keys()]) kill(id)
 }
 
+// 是否有存活的终端会话（供退出确认提示「仍有正在运行的任务」）
+function hasActive() {
+  for (const e of terms.values()) if (e && !e.dead) return true
+  return false
+}
+
 function register(ipcMain, winGetter) {
   getWin = winGetter
   const { clipboard } = require('electron')
@@ -232,4 +238,4 @@ function register(ipcMain, winGetter) {
   ipcMain.handle('zz:terminal:paste', () => clipboard.readText() || '')
 }
 
-module.exports = { register, create, write, resize, kill, list, killTask, killAll }
+module.exports = { register, create, write, resize, kill, list, killTask, killAll, hasActive }

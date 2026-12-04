@@ -192,6 +192,11 @@ function migrate(db, log) {
     db.prepare("INSERT INTO environments (id,name,kind,config,created_at,updated_at) VALUES ('local','本机','local','{}',?,?)").run(t, t)
     log && log('[zzwork] 已创建默认环境: 本机')
   }
+  // 启动时把上一进程遗留的「运行中」运行标记为已中断：新进程里不存在仍在跑的 run，
+  // 否则相关任务会一直显示「运行中」（停止按钮/空气泡卡住）。测试用独立 DB 时同样安全。
+  try {
+    db.prepare("UPDATE runs SET status='error', error=CASE WHEN COALESCE(error,'')='' THEN '应用重启，上一轮运行被中断' ELSE error END, finished_at=? WHERE status='running'").run(now())
+  } catch {}
 }
 
 function makeStore(log) {

@@ -234,6 +234,26 @@ module.exports = {
       const env = resolveTaskEnv(S, fakeTask)
       return require('./changes').repoStatus(fakeTask, env, p.path || fakeTask.path)
     })
+    // 文件树：聚合根/祖先仓与子目录仓库的改动条目
+    ipcMain.handle('zz:fs:gitStatusTree', async (_e, p) => {
+      const { getStore } = require('./store')
+      const { resolveTaskEnv } = require('../../core/envs')
+      const S = getStore()
+      const task = p.taskId ? S.getTask(p.taskId) : null
+      const fakeTask = task || { path: p.path }
+      const env = resolveTaskEnv(S, fakeTask)
+      return require('./changes').repoStatusDeep(fakeTask, env, p.path || fakeTask.path)
+    })
+    // 编辑器：某文件相对其仓库 HEAD 的行内改动（按文件就近找仓库，支持子目录子仓）
+    ipcMain.handle('zz:fs:fileDiff', async (_e, p) => {
+      const { getStore } = require('./store')
+      const { resolveTaskEnv } = require('../../core/envs')
+      const S = getStore()
+      const task = p.taskId ? S.getTask(p.taskId) : null
+      const fakeTask = task || { path: p.path }
+      const env = resolveTaskEnv(S, fakeTask)
+      return require('./changes').fileDiff(fakeTask, env, p.path, p.text)
+    })
     ipcMain.handle('zz:fs:exists', (_e, p) => {
       const r = parseRemotePath(p.path)
       if (r) return remotefs.exists(r.envId, r.remotePath)

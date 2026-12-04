@@ -161,7 +161,7 @@ async function start(p) {
         taskId: task.id, sessionId: session.id, text: `【任务】${task.name}\n【内容】${content}`,
         attachments: detAtts,
         onFinish: ({ status }) => {
-          if (status === 'done') toReview(task.id)
+          if (status === 'done') { toReview(task.id); chat.autoNameBoardTask(task.id).catch(() => {}) }
           if (activeRuns.get(task.id) === runId) activeRuns.delete(task.id)
         }
       })
@@ -187,7 +187,7 @@ async function sendMessage(p) {
     taskId: task.id, sessionId: p.sessionId, text: p.text,
     attachments: Array.isArray(p.attachments) ? p.attachments : [],
     onFinish: ({ status }) => {
-      if (status === 'done') toReview(task.id)
+      if (status === 'done') { toReview(task.id); chat.autoNameBoardTask(task.id).catch(() => {}) }
       if (activeRuns.get(task.id) === runId) activeRuns.delete(task.id)
     }
   })
@@ -224,7 +224,7 @@ async function resumeBoardTask(task) {
   const r = await chat.send({
     taskId: task.id, sessionId: session.id, text,
     onFinish: ({ status }) => {
-      if (status === 'done') toReview(task.id)
+      if (status === 'done') { toReview(task.id); chat.autoNameBoardTask(task.id).catch(() => {}) }
       if (activeRuns.get(task.id) === runId) activeRuns.delete(task.id)
     }
   })

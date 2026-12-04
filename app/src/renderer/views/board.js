@@ -43,6 +43,13 @@ export function initBoardView() {
     body.addEventListener('dragleave', onDragLeave)
     body.addEventListener('drop', onDrop)
   }
+  // 卡片执行完被自动命名后：更新本地名称并在看板视图下即时重绘
+  onChatEvent((ev) => {
+    if (!ev || ev.type !== 'taskRenamed') return
+    const c = state.boardCards.find((x) => x.id === ev.taskId)
+    if (c) c.name = ev.name
+    if (state.mode === 'board' || state.pane === 'board') renderBoard().catch(() => {})
+  })
 }
 
 function clearDropHl() {
@@ -668,6 +675,12 @@ export function mountCardChat(hostEl, card, preset) {
         meta: { files: ev.files || [], note: ev.note || '' }
       })
       render(); return
+    }
+    if (type === 'taskRenamed') {
+      card.name = ev.name
+      const t = hostEl.querySelector('.cardchat-t')
+      if (t) { t.textContent = ev.name; t.title = ev.name }
+      return
     }
     if (type === 'done') {
       running = false

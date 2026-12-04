@@ -15,6 +15,38 @@ function imgOf(frame) {
   return c.filter((x) => x.type === 'image' && x.source && x.source.data).length
 }
 
+// 读出图片块的实际像素尺寸（png/jpeg 头解析），用于验证「大图应被缩到长边 ≤1568 再发给模型」。
+function dimsOf(buf, mime) {
+  try {
+    if (mime === 'image/png' || (buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47)) {
+      return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) }
+    }
+    if (mime === 'image/jpeg' || (buf[0] === 0xFF && buf[1] === 0xD8)) {
+      let i = 2
+      while (i < buf.length) {
+        if (buf[i] !== 0xFF) { i++; continue }
+        const mk = buf[i + 1]
+        if (mk >= 0xC0 && mk <= 0xCF && mk !== 0xC4 && mk !== 0xC8 && mk !== 0xCC) {
+          return { h: buf.readUInt16BE(i + 5), w: buf.readUInt16BE(i + 7) }
+        }
+        i += 2 + buf.readUInt16BE(i + 2)
+      }
+    }
+  } catch {}
+  return null
+}
+function imgInfoOf(frame) {
+  const c = frame && frame.message && frame.message.content
+  if (!Array.isArray(c)) return { count: 0, dims: [] }
+  const imgs = c.filter((x) => x.type === 'image' && x.source && x.source.data)
+  const dims = []
+  for (const im of imgs) {
+    const d = dimsOf(Buffer.from(im.source.data, 'base64'), im.source.media_type)
+    if (d) dims.push(d.w + 'x' + d.h + ':' + (im.source.media_type || ''))
+  }
+  return { count: imgs.length, dims }
+}
+
 function emitReply(input) {
   const text = 'CLAUDE-FAKE 收到：' + input
   out({ type: 'stream_event', event: { type: 'content_block_delta', index: 3, delta: { type: 'text_delta', text: 'CLAUDE-FAKE 收到：' } } })
@@ -33,9 +65,17 @@ function emitOverflow() {
     usage: { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
 }
 
-function emitMain(raw, imgs) {
+function emitMain(raw, imgs, imgInfo) {
   const rawText = String(raw || '').trim()
-  const input = (imgs ? `[IMG:${imgs}] ` : '') + rawText
+  const dimTag = (imgs && imgInfo && imgInfo.dims && imgInfo.dims.length) ? `[DIM:${imgInfo.dims.join(',')}]` : ''
+  const input = (imgs ? `[IMG:${imgs}]${dimTag} ` : '') + rawText
+  // [[EMPTY]]：模拟模型/网关对本次请求返回空内容（无文字、也非报错），验证「空回复兜底提示」
+  if (rawText.indexOf('[[EMPTY]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    out({ type: 'result', result: '', session_id: 'fake-claude-session',
+      usage: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+    return
+  }
   // [[STALL]]：发出 init 后不再输出、永不结束，模拟网关无响应导致的卡死（看门狗应自动中止）
   if (rawText.indexOf('[[STALL]]') >= 0) {
     out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
@@ -88,6 +128,23 @@ function emitMain(raw, imgs) {
     setTimeout(() => emitReply(input), 3500)
     return
   }
+  // [[NOTIF]]：模拟 claude 内部「后台任务完成通知」额外先吐一个空 result（无文本、用量极小，
+  // 不含完整系统提示词），随后才处理用户真实请求。宿主若把这个空 result 误判为用户回合结束、
+  // 提前关闭 stdin，随后真实回合的写操作权限请求会报 Stream closed，答复丢失（表现为「不回复」）。
+  // 真实回合用 setTimeout 延迟发出：只有 stdin 仍打开、进程未被提前收尾时才会发生。
+  if (rawText.indexOf('[[NOTIF]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    out({ type: 'result', result: '', session_id: 'fake-claude-session',
+      usage: { input_tokens: 421, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+    setTimeout(() => {
+      const text = 'NOTIF-REAL 真实答复'
+      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
+      out({ type: 'assistant', message: { content: [{ type: 'text', text }] } })
+      out({ type: 'result', result: text, session_id: 'fake-claude-session',
+        usage: { input_tokens: 3000000, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+    }, 800)
+    return
+  }
   if (rawText.indexOf('[[ASK]]') >= 0) {
     // 触发一次 AskUserQuestion：等宿主回应 control_response 后再出结果
     out({
@@ -117,7 +174,7 @@ process.stdin.on('data', (chunk) => {
     if (!line.trim()) continue
     let frame = null
     try { frame = JSON.parse(line) } catch {}
-    if (frame && frame.type === 'user') emitMain(textOf(frame), imgOf(frame))
+    if (frame && frame.type === 'user') emitMain(textOf(frame), imgOf(frame), imgInfoOf(frame))
     else if (frame && frame.type === 'control_response') {
       const r = frame.response && frame.response.response
       const answers = (r && r.updatedInput && r.updatedInput.answers) || {}
