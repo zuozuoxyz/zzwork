@@ -8,6 +8,9 @@ import { showContextMenu } from '../components/contextMenu.js'
 import { toast } from '../components/toast.js'
 
 const expanded = new Set()
+// 每个目录最近一次「展开」的代号：快速来回点目录时，若期间又被点击/收起，丢弃迟到的
+// 并发 readDir 构建结果，避免同一目录的子项被插入多份而出现重复/错序。
+const openSeq = new Map()
 const CHEV = `<span class="chev">${ic('chevron-right', 12)}</span>`
 // 元数据目录不展示（项目文件视图只关心任务内容）
 const HIDDEN = new Set(['.zzwork'])
@@ -306,12 +309,19 @@ async function buildTree(body, host, dirPath, depth, after) {
         const fi = row.querySelector('.fi')
         if (fi) fi.innerHTML = ic(open ? 'folder-open' : 'folder', 13)
         refreshIcons()
-        if (open) {
-          await buildTree(body, host, it.path, depth + 1, row)
-          refreshIcons()
-        } else {
-          removeDescendants(body, it.path)
-        }
+        // 展开/收起都作用于「实时」树体：首次渲染是在脱离文档的临时容器里构建行，点击闭包里的
+        // body 并非当前 #ftreeBody；若对空容器做清理会残留子项，来回点就会越叠越多。锚定本行真实父节点。
+        const treeBody = row.parentNode || body
+        if (!open) { removeDescendants(treeBody, it.path); return }
+        // 展开：先清掉残留后代，再在脱离文档的容器里建好、一次性插到本行之后；用代号守住迟到的并发构建。
+        const seq = (openSeq.get(it.path) || 0) + 1
+        openSeq.set(it.path, seq)
+        removeDescendants(treeBody, it.path)
+        const fresh = document.createElement('div')
+        await buildTree(fresh, host, it.path, depth + 1, null)
+        if (openSeq.get(it.path) !== seq || !expanded.has(it.path) || !row.isConnected) return
+        row.after(...[...fresh.childNodes])
+        refreshIcons()
       } else {
         const ftOpts = host.__ftOpts || {}
         if (ftOpts.onOpenFile) await ftOpts.onOpenFile(it.path, it.name)

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { selectTask, waitToast, ensureTask } from './_helpers.mjs'
+import { sleep } from '../harness.mjs'
 
 async function task(app, name) {
   return (await app.store('tasks.list')).find((t) => t.name === name)
@@ -411,6 +412,47 @@ export default [
         await app.waitFor(`document.querySelectorAll('.tab[data-file]').length === 0`)
       } finally {
         fs.rmSync(file, { force: true })
+        await app.click('#ftRefresh')
+      }
+    }
+  },
+  {
+    name: '来回快速展开/收起文件夹不产生重复或错序子项（回归）',
+    async run(app) {
+      await ensureTask(app, '主任务改名')
+      const t = await task(app, '主任务改名')
+      const dir = path.join(t.path, 'toggle-dir')
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'only-a.txt'), 'a')
+      fs.writeFileSync(path.join(dir, 'only-b.txt'), 'b')
+      try {
+        await selectTask(app, '主任务改名')
+        await app.click('#ftRefresh')
+        await app.waitFor(`[...document.querySelectorAll('#filesTree .fr')].some(r=>r.title==='toggle-dir')`, 8000, '文件夹出现')
+        // 先等后台 git 状态加载触发的那次全量重绘落地，避免它把重复子项「洗」掉而掩盖竞态
+        await sleep(1200)
+        // 连续三次点击（开→关→开），中间不等待：模拟快速来回点，制造并发 readDir 构建
+        await app.call(() => {
+          const r = [...document.querySelectorAll('#filesTree .fr')].find((x) => x.title === 'toggle-dir')
+          if (!r) return false
+          r.click(); r.click(); r.click()
+          return true
+        })
+        await sleep(600)
+        const counts = await app.call(() => {
+          const rows = [...document.querySelectorAll('#filesTree .fr')]
+          return {
+            a: rows.filter((x) => x.title === 'only-a.txt').length,
+            b: rows.filter((x) => x.title === 'only-b.txt').length,
+            order: rows.filter((x) => /^only-[ab]\.txt$/.test(x.title)).map((x) => x.title)
+          }
+        })
+        assert.equal(counts.a, 1, 'only-a.txt 不应重复：' + JSON.stringify(counts))
+        assert.equal(counts.b, 1, 'only-b.txt 不应重复：' + JSON.stringify(counts))
+        assert.deepEqual(counts.order, ['only-a.txt', 'only-b.txt'], '子项顺序应正确：' + JSON.stringify(counts.order))
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
         await app.click('#ftRefresh')
       }
     }
