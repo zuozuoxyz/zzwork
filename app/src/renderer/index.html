@@ -47,6 +47,8 @@
       <div style="flex:1"></div>
       <div class="title-task" id="stTask">未选择任务</div>
       <button class="ib upd" id="updateBtn" hidden title="发现新版本"><i data-lucide="circle-arrow-up" style="width:14px;height:14px"></i></button>
+      <button class="ib ib-entry" id="onboardBtn" hidden title="新手指引 · 完成基础配置"><i data-lucide="graduation-cap" style="width:14px;height:14px"></i><span>新手指引</span><span class="ibbadge" id="onboardDot" hidden></span></button>
+      <button class="ib ib-entry" id="openProactiveBtn" title="主动任务 · 从飞书/Jira 等主动发现并处理待办"><i data-lucide="sparkles" style="width:14px;height:14px"></i><span>主动任务</span><span class="ibbadge" id="openProactiveBadge" hidden></span></button>
       <button class="ib ib-entry" id="openInboxBtn" title="需求便签 · 记录并归类需求"><i data-lucide="sticky-note" style="width:14px;height:14px"></i><span>需求便签</span><span class="ibbadge" id="openInboxBadge" hidden></span></button>
       <button class="ib" id="termToggle" title="终端 (Ctrl+`)"><i data-lucide="square-terminal" style="width:14px;height:14px"></i></button>
     </div>
@@ -55,13 +57,10 @@
       <div class="ab" id="activitybar">
         <button class="abi on" data-view="projects" title="项目"><i data-lucide="folder-check" style="width:20px;height:20px"></i></button>
         <button class="abi" data-view="board" title="看板"><i data-lucide="kanban-square" style="width:20px;height:20px"></i></button>
-        <button class="abi" data-view="envs" title="环境"><i data-lucide="server" style="width:20px;height:20px"></i></button>
-        <button class="abi" data-view="skills" title="Skills"><i data-lucide="wand-sparkles" style="width:20px;height:20px"></i></button>
-        <button class="abi" data-view="mcp" title="MCP"><i data-lucide="plug" style="width:20px;height:20px"></i></button>
-        <button class="abi" data-view="models" title="模型"><i data-lucide="cpu" style="width:20px;height:20px"></i></button>
         <button class="abi" data-view="notes" title="笔记"><i data-lucide="notebook" style="width:20px;height:20px"></i></button>
         <div class="absep"></div>
         <div class="sp"></div>
+        <button class="abi" data-view="account" title="账号"><i data-lucide="circle-user" style="width:20px;height:20px"></i></button>
         <button class="abi" id="abSet" title="设置"><i data-lucide="settings" style="width:19px;height:19px"></i></button>
       </div>
 
@@ -137,10 +136,21 @@
           <div class="ntrash" id="notesTrash"></div>
         </div>
 
+        <div class="panel" id="panel-account">
+          <div class="phead"><span class="t">账号</span>
+            <button class="ib" id="accountRefreshBtn" title="刷新登录状态"><i data-lucide="rotate-cw" style="width:13px;height:13px"></i></button>
+          </div>
+          <div class="pbody" id="accountBody"></div>
+        </div>
+
         <div class="panel" id="panel-settings">
           <div class="phead"><span class="t">设置</span></div>
           <div class="pbody">
             <div class="row sel" id="setGeneralRow"><i data-lucide="folder-cog" style="width:13px;height:13px"></i><span class="nm">常规设置</span></div>
+            <div class="row" id="setEnvsRow"><i data-lucide="server" style="width:13px;height:13px"></i><span class="nm">环境</span></div>
+            <div class="row" id="setSkillsRow"><i data-lucide="wand-sparkles" style="width:13px;height:13px"></i><span class="nm">Skills</span></div>
+            <div class="row" id="setMcpRow"><i data-lucide="plug" style="width:13px;height:13px"></i><span class="nm">MCP</span></div>
+            <div class="row" id="setModelsRow"><i data-lucide="cpu" style="width:13px;height:13px"></i><span class="nm">模型</span></div>
             <div class="row" id="setAboutRow"><i data-lucide="info" style="width:13px;height:13px"></i><span class="nm">关于</span></div>
           </div>
         </div>
@@ -187,6 +197,34 @@
                 <span class="hint">work 与看板任务 · 未开始 / 未完成 / 已完成</span>
               </div>
               <div class="inboxboard" id="inboxBoard"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="pane" id="pane-proactive">
+          <div class="prowrap">
+            <div class="proleft">
+              <div class="probar">
+                <i data-lucide="sparkles" style="width:13px;height:13px"></i>
+                <span class="t">信息源</span>
+                <span class="sp"></span>
+                <button class="btn sm" id="proTrainBtn" title="根据你的采纳/忽略记录更新偏好（写入主动任务 CLAUDE.md），让之后越跑越懂你"><i data-lucide="brain" style="width:13px;height:13px"></i><span id="proTrainLabel">更新偏好</span></button>
+                <button class="btn sm" id="proCheckAllBtn"><i data-lucide="radar" style="width:13px;height:13px"></i><span id="proCheckAllLabel">检查全部</span></button>
+              </div>
+              <div class="pro-sources" id="proSources"></div>
+              <div class="pro-hint" id="proHint">连接 = 用对应 CLI 取「当前用户」并与登录用户比对，一致即连接成功。连接后「检查」会由执行体经 Skill 拉取并判断需要你处理的事项，落在右侧；点开在会话中确认后由执行体代你执行。</div>
+            </div>
+            <div class="prohdiv" id="proHDiv" title="拖动调整左右"></div>
+            <div class="proright">
+              <div class="probar">
+                <i data-lucide="inbox" style="width:13px;height:13px"></i>
+                <span class="t">待处理</span>
+                <span class="hint">需要你确认的事项 · 点开在会话中处理</span>
+                <span class="sp"></span>
+                <span class="hint" id="proCount"></span>
+              </div>
+              <div class="pro-progress" id="proProgress" hidden></div>
+              <div class="pro-items" id="proItems"></div>
             </div>
           </div>
         </div>
@@ -313,6 +351,7 @@
     </div>
   </div>
 
+  <div id="onboard-host"></div>
   <div id="modal-host"></div>
   <div id="ctx-host"></div>
   <div id="toast-host"></div>

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { startFakeAI } from '../harness.mjs'
+import { fileURLToPath } from 'node:url'
 import { setView, createTaskUI } from './_helpers.mjs'
+
+const NOTES_FIXTURE = fileURLToPath(new URL('../fixtures/fake-notes-agent.cjs', import.meta.url))
 
 // 笔记 + llmwiki：笔记库建模为隐藏内部任务，复用三面板与对话；笔记原文做检索（保存即更新）。
 export default [
@@ -245,35 +247,18 @@ export default [
   {
     name: '笔记：其他任务只能建议，由笔记智能体决定并落盘',
     async run(app) {
-      const server = await startFakeAI({
-        delay: 10,
-        respond(parsed) {
-          const msgs = (parsed && parsed.messages) || []
-          const sys = String((msgs[0] && msgs[0].content) || '')
-          const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
-          const lu = lastUser ? String(lastUser.content || '') : ''
-          if (sys.includes('当前任务「笔记库」')) {
-            // 笔记智能体：首轮决定写入（新建），收到操作结果后收尾
-            if (lu.includes('笔记操作结果')) return ['已完成笔记更新。']
-            return ['已评估，值得记录。@@NOTE{"op":"create","title":"建议沉淀的结论","content":"关键结论 XYZ"}@@']
-          }
-          // 普通任务：只能建议，不能决定 op
-          if (lu.includes('笔记建议结果')) return ['好的，已建议笔记智能体处理。']
-          return ['建议把结论加入笔记。@@NOTESUGGEST{"title":"建议沉淀的结论","content":"关键结论 XYZ"}@@']
-        }
-      })
-      const pid = await app.store('providers.upsert', { provider: { name: '建议提供方', type: 'openai_compatible', base_url: server.url } })
-      await app.store('models.upsert', { model: { name: '建议模型', model_id: 'fake-1', type: 'openai_compatible', base_url: server.url, provider_id: pid, is_default: 1 } })
-      const mid = (await app.store('models.list')).find((x) => x.provider_id === pid).id
-      await app.invoke('secrets', 'set', { key: 'zzwork.key.provider.' + pid, value: 'sk-fake' })
+      // 笔记智能体/建议方均走 CLI（通用 CLI 执行体：按 prompt 扮演角色）
+      const agents = JSON.parse(await app.store('settings.get', { key: 'agents', dflt: '[]' }))
+      const notesAgent = { id: 'fake-notes', name: '笔记执行体', kind: 'cli', where: 'auto', cmd: `node "${NOTES_FIXTURE}" {prompt}` }
+      await app.store('agents.save', { list: [...agents.filter((a) => a.id !== 'fake-notes'), notesAgent] })
 
       const v = await app.invoke('notes', 'ensureVault')
-      await app.store('tasks.update', { id: v.taskId, patch: { agent_id: 'builtin', model_id: mid } })
+      await app.store('tasks.update', { id: v.taskId, patch: { agent_id: 'fake-notes', model_id: '' } })
 
       let t = null
       try {
         t = await createTaskUI(app, { name: '建议方D', type: 'work' })
-        await app.store('tasks.update', { id: t.id, patch: { agent_id: 'builtin', model_id: mid } })
+        await app.store('tasks.update', { id: t.id, patch: { agent_id: 'fake-notes', model_id: '' } })
         const init = await app.invoke('chat', 'init', { taskId: t.id })
         const sent = await app.invoke('chat', 'send', { taskId: t.id, sessionId: init.session.id, text: '把这个结论加入知识笔记' })
         await app.waitFor(`(async () => {
@@ -297,9 +282,9 @@ export default [
         const opsMsgs = await app.store('messages.list', { taskId: v.taskId, sessionId: ops.id })
         assert.ok(opsMsgs.some((m) => m.role === 'user' && m.content.includes('建议方D')), '隐藏会话应记录来源任务')
       } finally {
-        await server.close()
+        await app.store('agents.save', { list: agents })
         try { if (t) await app.store('tasks.delete', { id: t.id }) } catch {}
-        try { await app.store('providers.delete', { id: pid }) } catch {}
+        try { await app.store('tasks.update', { id: v.taskId, patch: { agent_id: 'claude-code', model_id: '' } }) } catch {}
       }
     }
   }

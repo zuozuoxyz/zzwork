@@ -70,10 +70,10 @@ export default [
       let t = (await app.store('tasks.list')).find((x) => x.name === '主任务改名')
       assert.equal(t.agent_id, 'claude-code')
       await selectTask(app, '主任务改名')
-      await app.selectValue('#agentSel', 'builtin')
-      await waitAgent('builtin')
+      await app.selectValue('#agentSel', 'codex')
+      await waitAgent('codex')
       t = (await app.store('tasks.list')).find((x) => x.name === '主任务改名')
-      assert.equal(t.agent_id, 'builtin')
+      assert.equal(t.agent_id, 'codex')
     }
   },
   {

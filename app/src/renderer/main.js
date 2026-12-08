@@ -9,8 +9,10 @@ import { initEnvsView, renderEnvs, renderEnvDetail, loadDetectCache, refreshEnvs
 import { initSkillsView, renderSkills, renderSkillDetail } from './views/skills.js'
 import { initMcpView, renderMcp, renderMcpDetail } from './views/mcp.js'
 import { initModelsView, renderModels, renderModelDetail, renderProviderDetail } from './views/models.js'
+import { initAccountView, renderAccounts, renderAccountDetail } from './views/account.js'
 import { renderSettings } from './views/settings.js'
 import { initInboxView, renderInboxBoard, renderInboxCode, updateInboxBadge } from './views/inbox.js'
+import { initProactiveView, updateProactiveBadge } from './views/proactive.js'
 import { renderBoard, initBoardView, mountCardChat } from './views/board.js'
 import { initNotesView, renderNotesPanel, restoreNoteTabs } from './views/notes.js'
 import { renderTabs, showPane } from './workbench/tabs.js'
@@ -22,16 +24,30 @@ import { renderFileTree } from './workbench/fileTree.js'
 import { initTerminalView, attachTaskTerminal } from './workbench/terminal.js'
 import { initUpdate } from './update.js'
 import { initQuitConfirm } from './lib/quitconfirm.js'
+import { initOnboarding } from './workbench/onboarding.js'
 
-const ITEM_VIEW = { env: 'envs', skill: 'skills', mcp: 'mcp', model: 'models', provider: 'models' }
-const ITEM_ICON = { env: 'server', skill: 'file-text', mcp: 'plug', model: 'cpu', provider: 'server' }
-const ITEM_LABEL = { env: '环境', skill: 'Skill', mcp: 'MCP', model: '模型', provider: '提供方' }
+const ITEM_VIEW = { env: 'envs', skill: 'skills', mcp: 'mcp', model: 'models', provider: 'models', account: 'account' }
+const ITEM_ICON = { env: 'server', skill: 'file-text', mcp: 'plug', model: 'cpu', provider: 'server', account: 'circle-user' }
+const ITEM_LABEL = { env: '环境', skill: 'Skill', mcp: 'MCP', model: '模型', provider: '提供方', account: '账号' }
+// 环境/Skills/MCP/模型 收进「设置」：不再占活动栏，改由设置侧栏进入
+const CONFIG_VIEWS = new Set(['envs', 'skills', 'mcp', 'models'])
+// 进入配置子页时高亮设置侧栏中对应的那一行
+const SETTINGS_ROW_ID = { settings: 'setGeneralRow', envs: 'setEnvsRow', skills: 'setSkillsRow', mcp: 'setMcpRow', models: 'setModelsRow' }
 
 function setView(v) {
   state.view = v
   $$('.abi[data-view]').forEach((b) => b.classList.toggle('on', b.getAttribute('data-view') === v))
-  $('#abSet').classList.toggle('on', v === 'settings')
-  $$('.panel').forEach((p) => p.classList.toggle('on', p.id === 'panel-' + v))
+  $('#abSet').classList.toggle('on', v === 'settings' || CONFIG_VIEWS.has(v))
+  // 配置子页：设置侧栏常驻，分类列表叠在其下（不再把设置整列换掉）
+  const stack = CONFIG_VIEWS.has(v)
+  $$('.panel').forEach((p) => {
+    if (p.id === 'panel-settings') p.classList.toggle('on', v === 'settings' || stack)
+    else p.classList.toggle('on', p.id === 'panel-' + v)
+  })
+  const side = document.querySelector('#zzv .side')
+  if (side) side.classList.toggle('cfg-stack', stack)
+  const activeRow = SETTINGS_ROW_ID[v] || null
+  $$('#panel-settings .row').forEach((r) => r.classList.toggle('sel', !!activeRow && r.id === activeRow))
 }
 
 const TASK_PANES = new Set(['info', 'session', 'ai', 'file', 'note'])
@@ -177,6 +193,7 @@ function closeCardTab(id) {
 function exitSpecialMode() {
   if (state.mode === 'item') { closeItem(); return }
   if (state.pane === 'inbox') { closeInbox(); return }
+  if (state.pane === 'proactive') { closeProactive(); return }
   abandonCardTabs()
   if (state.mode === 'board' || state.mode === 'settings' || state.mode === 'card') {
     state.mode = 'task'
@@ -189,7 +206,7 @@ function exitSpecialMode() {
 }
 
 // 侧栏导航项默认展示的详情：环境→本机；模型→首个提供方；skill/mcp→首个
-const DEFAULT_ITEM_VIEW = new Set(['envs', 'models', 'skills', 'mcp'])
+const DEFAULT_ITEM_VIEW = new Set(['envs', 'models', 'skills', 'mcp', 'account'])
 function preferredItem(v) {
   if (v === 'envs') {
     const e = state.envs.find((x) => x.kind === 'local') || state.envs[0]
@@ -198,6 +215,10 @@ function preferredItem(v) {
   if (v === 'models') {
     const p = state.providers[0]
     return p ? { kind: 'provider', id: p.id } : null
+  }
+  if (v === 'account') {
+    const a = (state.vendors || [])[0]
+    return a ? { kind: 'account', id: a.vendor } : null
   }
   if (v === 'skills') {
     const s = state.skills[0]
@@ -216,6 +237,7 @@ function renderSidebars() {
   renderSkills()
   renderMcp()
   renderModels()
+  renderAccounts()
 }
 
 async function selectTask(id) {
@@ -304,6 +326,11 @@ function openItem(payload) {
     label += '：' + (p ? p.name : '')
     state.item = { kind, id, label, icon: ITEM_ICON[kind] }
     renderProviderDetail(id)
+  } else if (kind === 'account') {
+    const a = (state.vendors || []).find((x) => x.vendor === id)
+    label += '：' + (a ? a.name : '')
+    state.item = { kind, id, label, icon: ITEM_ICON[kind] }
+    renderAccountDetail(id)
   }
   state.mode = 'item'
   renderTabs()
@@ -323,6 +350,7 @@ async function openInbox() {
   abandonCardTabs()
   rememberTaskPane()
   state.inboxOpen = true
+  state.proactiveOpen = false
   state.mode = 'task'
   state.item = null
   showPane('inbox')
@@ -336,6 +364,29 @@ async function openInbox() {
 function closeInbox() {
   state.inboxOpen = false
   if (state.pane === 'inbox') {
+    let next = state.taskId ? (state.lastTaskPane || 'ai') : 'info'
+    if (next === 'file' && !state.activeFile) next = 'ai'
+    showPane(next)
+  }
+  renderTabs()
+}
+
+// 主动任务页：左信息源 / 右待处理，独占 tab（同需求便签）
+function openProactive() {
+  abandonCardTabs()
+  rememberTaskPane()
+  state.inboxOpen = false
+  state.proactiveOpen = true
+  state.mode = 'task'
+  state.item = null
+  showPane('proactive')
+  renderTabs()
+  updateProactiveBadge().catch(() => {})
+}
+
+function closeProactive() {
+  state.proactiveOpen = false
+  if (state.pane === 'proactive') {
     let next = state.taskId ? (state.lastTaskPane || 'ai') : 'info'
     if (next === 'file' && !state.activeFile) next = 'ai'
     showPane(next)
@@ -378,6 +429,16 @@ function openSettings() {
   renderTabs()
   showPane('settings')
   renderSettings()
+}
+
+// 从设置侧栏进入配置子页（环境/Skills/MCP/模型）：行为与原活动栏入口一致
+function openConfigView(v) {
+  const stayingOnItem = state.mode === 'item' && state.item && ITEM_VIEW[state.item.kind] === v
+  setView(v)
+  if (stayingOnItem) return
+  const pick = preferredItem(v)
+  if (pick) { emit('open-item', pick); return }
+  exitSpecialMode()
 }
 
 // 侧栏与编辑区之间可拖动调整宽度（持久化到 settings，重启保留）
@@ -438,6 +499,10 @@ function bindEvents() {
   $('#abSet').addEventListener('click', openSettings)
   $('#setGeneralRow').addEventListener('click', openSettings)
   $('#setAboutRow').addEventListener('click', openSettings)
+  $('#setEnvsRow').addEventListener('click', () => openConfigView('envs'))
+  $('#setSkillsRow').addEventListener('click', () => openConfigView('skills'))
+  $('#setMcpRow').addEventListener('click', () => openConfigView('mcp'))
+  $('#setModelsRow').addEventListener('click', () => openConfigView('models'))
 
   const filterInput = $('#cmdInput')
   filterInput.addEventListener('input', () => {
@@ -453,6 +518,8 @@ function bindEvents() {
   on('close-item', closeItem)
   on('open-inbox', openInbox)
   on('close-inbox', closeInbox)
+  on('open-proactive', openProactive)
+  on('close-proactive', closeProactive)
   on('open-settings', openSettings)
   on('open-card-tab', (p) => { if (p && p.card) openCardTab(p.card, p.sessionId) })
   on('card-activate', activateCardTab)
@@ -486,11 +553,12 @@ function bindEvents() {
     // 便签激活时隐藏左侧栏，编辑区更宽；标题栏入口同步高亮
     const root = document.getElementById('zzv')
     if (root) {
-      root.classList.toggle('inbox-only', name === 'inbox')
-      // 便签、看板为整页上下文，不显示底部终端
-      root.classList.toggle('hide-term', name === 'inbox' || name === 'board')
+      root.classList.toggle('inbox-only', name === 'inbox' || name === 'proactive')
+      // 便签、看板、主动任务为整页上下文，不显示底部终端
+      root.classList.toggle('hide-term', name === 'inbox' || name === 'board' || name === 'proactive')
     }
     const ib = $('#openInboxBtn'); if (ib) ib.classList.toggle('on', name === 'inbox')
+    const pb = $('#openProactiveBtn'); if (pb) pb.classList.toggle('on', name === 'proactive')
     if (name === 'ai' && state.taskId) refreshChatHeader()
   })
   on('open-session', async ({ taskId, sessionId } = {}) => {
@@ -533,14 +601,17 @@ async function boot() {
     initSkillsView()
     initMcpView()
     initModelsView()
+    initAccountView()
     initSessionView()
     initChatView()
     initInboxView()
+    initProactiveView()
     initBoardView()
     initNotesView()
     initTerminalView()
     initUpdate()
     initQuitConfirm()
+    initOnboarding()
     await initSideSplit()
     bindEvents()
 

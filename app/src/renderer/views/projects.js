@@ -1,6 +1,6 @@
 // 项目视图：分组 + 任务树
 import { store, fsapi, dialog, env as envApi } from '../lib/api.js'
-import { state, emit, isArchived, isNotesVault } from '../lib/state.js'
+import { state, emit, isArchived, isNotesVault, isOnboardingTask, isProactiveTask } from '../lib/state.js'
 import { $, esc, ic, taskIcon, refreshIcons, joinPath, safeName, dirname, envLabelFromPath, fmtTime } from '../lib/ui.js'
 import { reloadTasks, reloadGroups, reloadTrash } from '../lib/data.js'
 import { promptText, openModal } from '../components/modal.js'
@@ -157,7 +157,7 @@ export function renderProjects() {
   const byGroup = new Map()
   const ungrouped = []
   for (const t of state.tasks) {
-    if (t.scope === 'board' || isArchived(t) || isNotesVault(t)) continue
+    if (t.scope === 'board' || isArchived(t) || isNotesVault(t) || isOnboardingTask(t) || isProactiveTask(t)) continue
     if (!match(t)) continue
     if (t.group_id && groupIds.has(t.group_id)) {
       if (!byGroup.has(t.group_id)) byGroup.set(t.group_id, [])
@@ -238,7 +238,7 @@ export function renderProjects() {
         : `<div class="empty" style="padding:8px 12px">回收站为空</div>`
     }
     // 归档（已完成的非看板任务，固定在回收站下方）
-    const arch = state.tasks.filter(isArchived)
+    const arch = state.tasks.filter((t) => isArchived(t) && !isProactiveTask(t))
     markup += `<div class="row g archive-head${state.archiveOpen ? ' open' : ''}" data-archive="1">
       ${ic(state.archiveOpen ? 'chevron-down' : 'chevron-right', 12)}
       ${ic('archive', 13, '#8b949e')}
@@ -372,14 +372,14 @@ export function renderProjects() {
   })
 }
 
-// 优先使用环境配置的默认执行体；不可用时回退到该环境首个可用执行体或内置
+// 优先使用环境配置的默认执行体；不可用时回退到该环境首个可用执行体
 function pickEnvAgent(env) {
   const det = state.detected[env.id]
   const okIds = det ? det.list.filter((a) => a.ok).map((a) => a.id) : null
   const def = env.config && env.config.defaultAgent
-  if (def && (def === 'builtin' || !okIds || okIds.includes(def))) return def
+  if (def && (!okIds || okIds.includes(def))) return def
   return (state.agents.find((a) => a.kind === 'cli' && okIds && okIds.includes(a.id))
-    || state.agents.find((a) => a.kind === 'builtin') || state.agents[0] || {}).id || 'builtin'
+    || state.agents.find((a) => a.kind === 'cli') || state.agents[0] || {}).id || 'claude-code'
 }
 
 // 新建任务前确保已识别该环境的执行体（优先用已缓存结果）

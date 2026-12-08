@@ -53,7 +53,7 @@ export default [
   {
     name: '会话头部信息',
     async run(app) {
-      const t = await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+      const t = await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
       await selectTask(app, '主任务改名')
       await openAiTab(app)
       assert.ok(await app.visible('#newSessionBtn'), '应有新建会话按钮')
@@ -88,79 +88,53 @@ export default [
         assert.ok(String(last.error || '').includes('未找到命令'), last.error)
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
       }
     }
   },
   {
-    name: '未设置 Key 的错误路径',
+    name: '执行体流式回复并落盘',
     async run(app) {
-      const setup = await setupProviderModel(app, { url: 'http://127.0.0.1:1/v1', name: '无Key提供方', keyed: false })
-      const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: setup.mid })
-      await selectTask(app, '主任务改名')
+      const t = await bindTask(app, '流式回复任务', { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, '流式回复任务')
       await openAiTab(app)
-      await sendChat(app, '你好无Key')
-      await app.waitFor(`document.querySelector('#chatInner').textContent.includes('未设置 API Key')`, 15000, '未设置 Key 提示')
-      const msgs = await messagesOf(app, t.id)
-      assert.equal(msgs[msgs.length - 2].content, '你好无Key')
-      assert.equal(msgs[msgs.length - 1].content, '(未设置 API Key，已中断)')
-      await app.store('providers.delete', { id: setup.pid })
-      await bindTask(app, '主任务改名', { model_id: '' })
+      await sendChat(app, '流式测试')
+      await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：流式测试'))`, 20000, '流式回复渲染')
+      await app.waitFor(`document.querySelector('#chatStop').style.display === 'none'`, 15000, '回合结束（停止按钮隐藏）')
+      await app.waitFor(`(async () => {
+        const msgs = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)} })
+        const xs = msgs.filter((m) => m.role === 'assistant' && ((m.kind || 'text') === 'text'))
+        const last = xs[xs.length - 1]
+        return !!(last && last.content.includes('CLAUDE-FAKE 收到：流式测试'))
+      })()`, 10000, '回复落库')
+      const chatFile = path.join(t.path, '.zzwork', 'chat', new Date().toISOString().slice(0, 10) + '.md')
+      assert.ok(fs.existsSync(chatFile), '对话应落盘: ' + chatFile)
+      const md = fs.readFileSync(chatFile, 'utf8')
+      assert.ok(md.includes('流式测试'))
+      assert.ok(md.includes('CLAUDE-FAKE'))
     }
   },
   {
-    name: '内置模型流式回复并落盘',
+    name: '停止生成（中断流式输出，保留半截回复）',
     async run(app) {
-      const server = await startFakeAI({ chunks: ['你好', '，我是', '测试模型。'], delay: 150 })
-      try {
-        const setup = await setupProviderModel(app, { url: server.url, name: '流式提供方' })
-        const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: setup.mid })
-        await selectTask(app, '主任务改名')
-        await openAiTab(app)
-        await sendChat(app, '流式测试')
-        await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('你好，我是测试模型。'))`, 20000, '流式回复渲染')
-        await app.waitFor(`document.querySelector('#chatStop').style.display === 'none'`, 15000, '回合结束（停止按钮隐藏）')
-        const msgs = await messagesOf(app, t.id)
+      const t = await bindTask(app, '停止测试任务', { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, '停止测试任务')
+      await openAiTab(app)
+      await sendChat(app, '[[STREAMSLOW]]停止测试')
+      await app.waitFor(`document.querySelector('#chatStop').style.display !== 'none'`, 10000, '停止按钮出现')
+      // 让执行体先流出若干片段再中止，验证「中断前已生成内容」被保留
+      await sleep(600)
+      await app.click('#chatStop')
+      await app.waitFor(`(async () => {
+        const msgs = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)} })
         const last = msgs[msgs.length - 1]
-        assert.equal(last.role, 'assistant')
-        assert.equal(last.content, '你好，我是测试模型。')
-        const chatFile = path.join(t.path, '.zzwork', 'chat', new Date().toISOString().slice(0, 10) + '.md')
-        assert.ok(fs.existsSync(chatFile), '对话应落盘: ' + chatFile)
-        const md = fs.readFileSync(chatFile, 'utf8')
-        assert.ok(md.includes('流式测试'))
-        assert.ok(md.includes('你好，我是测试模型。'))
-      } finally {
-        await server.close()
-      }
-    }
-  },
-  {
-    name: '停止生成（中断流式输出）',
-    async run(app) {
-      const chunks = Array.from({ length: 12 }, (_, i) => `片段${i + 1} `)
-      const server = await startFakeAI({ chunks, delay: 250 })
-      try {
-        const setup = await setupProviderModel(app, { url: server.url, name: '慢速提供方' })
-        const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: setup.mid })
-        await selectTask(app, '主任务改名')
-        await openAiTab(app)
-        await sendChat(app, '停止测试')
-        await app.waitFor(`document.querySelector('#chatStop').style.display !== 'none'`, 10000, '停止按钮出现')
-        await sleep(400)
-        await app.click('#chatStop')
-        await app.waitFor(`(async () => {
-          const msgs = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)} })
-          const last = msgs[msgs.length - 1]
-          return !!(last && last.role === 'assistant' && last.content.includes('(已停止)'))
-        })()`, 15000, '已停止消息落库')
-        await app.waitFor(`document.querySelector('#chatSend').style.display !== 'none'`, 10000, '停止后按钮恢复')
-        const msgs = await messagesOf(app, t.id)
-        const last = msgs[msgs.length - 1]
-        assert.ok(last.content.includes('(已停止)'))
-        assert.ok(last.content.length < chunks.join('').length + 20, '停止后不应输出全部内容')
-      } finally {
-        await server.close()
-      }
+        return !!(last && last.role === 'assistant' && last.content.includes('被用户中止'))
+      })()`, 15000, '中止消息落库')
+      await app.waitFor(`document.querySelector('#chatSend').style.display !== 'none'`, 10000, '停止后按钮恢复')
+      const aborted = (await messagesOf(app, t.id)).find((m) => m.role === 'assistant' && String(m.content).includes('被用户中止'))
+      assert.ok(aborted, '应落库一条被中止的消息')
+      assert.ok(aborted.content.includes('片段'), '应保留已流出的半截内容：' + aborted.content)
+      assert.ok(!aborted.content.includes('片段12'), '中止后不应输出全部内容')
     }
   },
   {
@@ -170,8 +144,8 @@ export default [
       const fake = { id: 'fake-test', name: '假执行体', kind: 'cli', where: 'auto', cmd: `node "${AGENT_FIXTURE}" {prompt}` }
       await app.store('agents.save', { list: [...agents.filter((a) => a.id !== 'fake-test'), fake] })
       try {
-        const t = await bindTask(app, '主任务改名', { agent_id: 'fake-test', model_id: '' })
-        await selectTask(app, '主任务改名')
+        const t = await bindTask(app, '命令行任务', { agent_id: 'fake-test', model_id: '' })
+        await selectTask(app, '命令行任务')
         await openAiTab(app)
         await sendChat(app, '命令行测试')
         await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('FAKE-AGENT 收到：命令行测试'))`, 20000, 'CLI 输出渲染')
@@ -180,42 +154,34 @@ export default [
           const last = msgs[msgs.length - 1]
           return !!(last && last.role === 'assistant' && last.content.includes('FAKE-AGENT 收到：命令行测试'))
         })()`, 10000, 'CLI 回复落库')
-        const msgs = await messagesOf(app, t.id)
-        const last = msgs[msgs.length - 1]
-        assert.equal(last.role, 'assistant')
-        assert.ok(last.content.includes('FAKE-AGENT 收到：命令行测试'))
+        const found = (await messagesOf(app, t.id)).find((m) => m.role === 'assistant' && String(m.content).includes('FAKE-AGENT 收到：命令行测试'))
+        assert.ok(found, 'CLI 回复应落库')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, '主任务改名', { agent_id: 'builtin' })
       }
     }
   },
   {
-    name: '内置模型展示思考过程（可折叠回看）',
+    name: '执行体展示思考过程（可折叠回看）',
     async run(app) {
-      const server = await startFakeAI({ thinking: ['先拆解问题，', '再给出结论。'], chunks: ['答案是 221。'], delay: 20 })
-      try {
-        const setup = await setupProviderModel(app, { url: server.url, name: '思考提供方' })
-        const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: setup.mid })
-        await selectTask(app, '主任务改名')
-        await openAiTab(app)
-        await sendChat(app, '思考测试')
-        await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('答案是 221。'))`, 20000, '内置回复渲染')
-        await app.waitFor(`[...document.querySelectorAll('.workbox .thinktext')].some(e=>e.textContent.includes('先拆解问题'))`, 10000, '思考过程渲染')
-        await app.waitFor(`(async () => {
-          const msgs = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)} })
-          // 回合结束后的「会话摘要/任务简介」等 aux 卡片可能晚于正文落库，需只取最后一条正文助手消息
-          const xs = msgs.filter((m) => m.role === 'assistant' && ((m.kind || 'text') === 'text'))
-          const last = xs[xs.length - 1]
-          return !!(last && String(last.meta || '').includes('先拆解问题'))
-        })()`, 10000, '思考过程落库')
-        const msgs = await messagesOf(app, t.id)
+      const t = await bindTask(app, '思考测试任务', { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, '思考测试任务')
+      await openAiTab(app)
+      await sendChat(app, '思考测试')
+      await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：思考测试'))`, 20000, '回复渲染')
+      await app.waitFor(`[...document.querySelectorAll('.workbox .thinktext')].some(e=>e.textContent.includes('CLAUDE-THINK'))`, 10000, '思考过程渲染')
+      await app.waitFor(`(async () => {
+        const msgs = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)} })
+        // 回合结束后的「会话摘要/任务简介」等 aux 卡片可能晚于正文落库，需只取最后一条正文助手消息
         const xs = msgs.filter((m) => m.role === 'assistant' && ((m.kind || 'text') === 'text'))
-        assert.equal(xs[xs.length - 1].content, '答案是 221。', '思考过程不应混入正文')
-      } finally {
-        await server.close()
-        await bindTask(app, '主任务改名', { model_id: '' })
-      }
+        const last = xs[xs.length - 1]
+        return !!(last && String(last.meta || '').includes('CLAUDE-THINK'))
+      })()`, 10000, '思考过程落库')
+      const msgs = await messagesOf(app, t.id)
+      const xs = msgs.filter((m) => m.role === 'assistant' && ((m.kind || 'text') === 'text'))
+      const last = xs[xs.length - 1]
+      assert.ok(last.content.includes('CLAUDE-FAKE 收到：思考测试'))
+      assert.ok(!last.content.includes('CLAUDE-THINK 先理解输入'), '思考过程不应混入正文')
     }
   },
   {
@@ -265,7 +231,7 @@ export default [
         assert.ok(String(reply.meta || '').includes('ls'), '运行步骤应随消息落库')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
       }
     }
   },
@@ -296,7 +262,7 @@ export default [
         assert.ok(!txt.includes('【本会话最近对话'), '有 sid 时不应再附纯文本历史')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, name, { agent_id: 'builtin' })
+        await bindTask(app, name, { agent_id: 'claude-code' })
       }
     }
   },
@@ -319,15 +285,15 @@ export default [
         await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('第二行秘密标记ZZTOP'))`, 20000, '多行提示词应完整送达执行体')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, name, { agent_id: 'builtin' })
+        await bindTask(app, name, { agent_id: 'claude-code' })
       }
     }
   },
   {
     name: '聊天输入草稿按任务隔离（切换任务不串台）',
     async run(app) {
-      await bindTask(app, '草稿任务甲', { agent_id: 'builtin' })
-      await bindTask(app, '草稿任务乙', { agent_id: 'builtin' })
+      await bindTask(app, '草稿任务甲', { agent_id: 'claude-code' })
+      await bindTask(app, '草稿任务乙', { agent_id: 'claude-code' })
       await selectTask(app, '草稿任务甲')
       await openAiTab(app)
       await app.setValue('#chatInput', '这是甲任务的草稿XYZ')
@@ -373,7 +339,7 @@ export default [
         assert.ok(rejected, '越界路径应被拒绝')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, name, { agent_id: 'builtin' })
+        await bindTask(app, name, { agent_id: 'claude-code' })
       }
     }
   },
@@ -450,7 +416,7 @@ export default [
       const m = /\[DIM:(\d+)x(\d+):/.exec(txt)
       assert.ok(m, '应有尺寸回报：' + txt)
       assert.ok(Math.max(+m[1], +m[2]) <= 1568, '长边应缩到 ≤1568，实际 ' + m[1] + 'x' + m[2])
-      await bindTask(app, name, { agent_id: 'builtin' })
+      await bindTask(app, name, { agent_id: 'claude-code' })
     }
   },
   {
@@ -474,7 +440,7 @@ export default [
       const last = [...msgs].reverse().find((m) => m.role === 'assistant' && m.kind === 'text')
       assert.ok(last, '应有助手消息')
       assert.ok(/模型未返回文字内容/.test(String(last.content)) && /带图片/.test(String(last.content)), '空回复应给出可读提示：' + (last && last.content))
-      await bindTask(app, name, { agent_id: 'builtin' })
+      await bindTask(app, name, { agent_id: 'claude-code' })
     }
   },
   {
@@ -506,8 +472,8 @@ export default [
   {
     name: 'Claude 执行体流式输出（stream-json）',
     async run(app) {
-      const t = await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
-      await selectTask(app, '主任务改名')
+      const t = await bindTask(app, '流式协议任务', { agent_id: 'claude-code', model_id: '' })
+      await selectTask(app, '流式协议任务')
       await openAiTab(app)
       await sendChat(app, 'claude你好')
       await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：claude你好'))`, 20000, 'Claude 流式输出渲染')
@@ -549,7 +515,7 @@ export default [
       assert.equal(Number(cLastRun.cached_tokens), 500, 'runs 应落盘真实缓存 token')
       const sessions = await app.store('sessions.list', { taskId: t.id })
       assert.ok(sessions.some((s) => String(s.meta || '').includes('fake-claude-session')), '应记录 claude 会话 id')
-      await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+      await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
     }
   },
   {
@@ -604,7 +570,7 @@ export default [
       const msgs = await messagesOf(app, t.id)
       const last = msgs[msgs.length - 1]
       assert.ok(last && last.role === 'assistant' && last.content.includes('CLAUDE-FAKE'), '收尾消息应落库')
-      await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+      await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
     }
   },
   {
@@ -633,7 +599,7 @@ export default [
       })()`, 15000, '回答反馈落库')
       const msgs = await messagesOf(app, t.id)
       assert.ok(msgs.some((m) => m.content.includes('已回答：A 选项')), '回答应反馈给模型并落库')
-      await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+      await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
     }
   },
   {
@@ -828,7 +794,7 @@ export default [
         assert.ok(fs.existsSync(path.join(t.path, 'ai-note.md')), '执行体应已在任务目录写入文件')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
       }
     }
   },
@@ -856,14 +822,14 @@ export default [
         await app.waitFor(`[...document.querySelectorAll('.tab')].some((t)=>t.textContent.includes('rich-note.md'))`, 8000, '点击链接打开文件')
       } finally {
         await app.store('agents.save', { list: agents })
-        await bindTask(app, '主任务改名', { agent_id: 'builtin' })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code' })
       }
     }
   },
   {
     name: '输入 @ 选择文件路径',
     async run(app) {
-      const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: '' })
+      const t = await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
       await app.invoke('fs', 'writeFile', { path: path.join(t.path, 'mentionpick.md'), content: '# pick' })
       await selectTask(app, '主任务改名')
       await openAiTab(app)
@@ -890,7 +856,7 @@ export default [
   {
     name: '输入 @ 引用文件夹',
     async run(app) {
-      const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: '' })
+      const t = await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
       await app.invoke('fs', 'mkdir', { path: path.join(t.path, 'folderdir') })
       await selectTask(app, '主任务改名')
       await openAiTab(app)
@@ -910,7 +876,7 @@ export default [
   {
     name: '输入 @ 用 Tab 进入目录并继续选择',
     async run(app) {
-      const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: '' })
+      const t = await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
       await app.invoke('fs', 'mkdir', { path: path.join(t.path, 'navdir') })
       await app.invoke('fs', 'writeFile', { path: path.join(t.path, 'navdir', 'inner.md'), content: '# inner' })
       await selectTask(app, '主任务改名')
@@ -936,27 +902,53 @@ export default [
     }
   },
   {
+    name: '@ 选择器只列出项目任务，不含主动任务的隐藏任务',
+    async run(app) {
+      const ts = Date.now()
+      const normalName = 'MENTION-NORMAL-' + ts
+      await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
+      // 一个普通任务 + 一个主动任务（隐藏，scope=proactive）
+      const norm = await createTaskUI(app, { name: normalName })
+      const ing = await app.invoke('proactive', 'ingest', {
+        sourceId: 'jira',
+        items: [{ externalId: 'JMP-' + ts, title: 'MENTION-PROA-' + ts, summary: '主动任务不应出现在 @ 列表' }]
+      })
+      const proaId = ing.created[0]
+      try {
+        await selectTask(app, '主任务改名')
+        await openAiTab(app)
+        await app.waitFor(`(() => { const el=document.querySelector('#chatInput'); return !!el && !el.disabled })()`, 8000, '输入框可用')
+        await app.setValue('#chatInput', '')
+        await app.clickEl('#chatInput')
+        await app.insertText('@MENTION-')
+        await app.waitFor(`(() => { const m=document.querySelector('#chatMention'); return !!m && m.style.display==='block' })()`, 8000, '@ 选择器出现')
+        await app.waitFor(`[...document.querySelectorAll('#chatMention .mi.task .mn')].some((x)=>x.textContent===${JSON.stringify(normalName)})`, 8000, '项目任务应出现在 @ 列表')
+        const hasProa = await app.call(() => [...document.querySelectorAll('#chatMention .mi.task .mn')].some((x) => x.textContent.includes('MENTION-PROA-')))
+        assert.equal(hasProa, false, '主动任务的隐藏任务不应出现在 @ 列表')
+      } finally {
+        // 清理：删除主动任务与临时普通任务，避免影响后续主动任务空状态用例
+        try { await app.store('tasks.delete', { id: proaId }) } catch {}
+        try { await app.store('tasks.delete', { id: norm.id }) } catch {}
+        await app.setValue('#chatInput', '')
+        await app.pressKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
+      }
+    }
+  },
+  {
     name: '运行中发送进入队列，AI 结束后自动接力',
     async run(app) {
-      const first = Array.from({ length: 10 }, (_, i) => `慢${i + 1}`)
-      const server = await startFakeAI({
-        delay: 200,
-        respond: (parsed, index) => {
-          const msgs = parsed.messages || []
-          const last = msgs[msgs.length - 1]
-          const txt = (last && last.content) || ''
-          if (index === 1) return first
-          return ['回声：' + txt]
-        }
-      })
+      const SLOW_FIXTURE = fileURLToPath(new URL('../fixtures/fake-slow-agent.cjs', import.meta.url))
+      const agents = JSON.parse(await app.store('settings.get', { key: 'agents', dflt: '[]' }))
+      const slow = { id: 'fake-slow', name: '慢速执行体', kind: 'cli', where: 'auto', cmd: `node "${SLOW_FIXTURE}" {prompt}` }
+      await app.store('agents.save', { list: [...agents.filter((a) => a.id !== 'fake-slow'), slow] })
       try {
-        const setup = await setupProviderModel(app, { url: server.url, name: '队列提供方' })
-        const t = await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: setup.mid })
+        const t = await bindTask(app, '主任务改名', { agent_id: 'fake-slow', model_id: '' })
         await selectTask(app, '主任务改名')
         await openAiTab(app)
         await sendChat(app, '队列第一条')
         await app.waitFor(`document.querySelector('#chatStop').style.display !== 'none'`, 10000, '运行中显示停止')
-        // 运行中继续发送 → 进入队列、显示在输入框上方
+        // 通用 CLI 不支持运行中插入 → 运行中继续发送会进入队列、显示在输入框上方
         await app.setValue('#chatInput', '排队的第二条')
         await app.click('#chatSend')
         await app.waitFor(`!!document.querySelector('#chatQueue.on')`, 5000, '队列面板出现')
@@ -968,19 +960,20 @@ export default [
         const msgs = await messagesOf(app, t.id)
         assert.ok(msgs.some((m) => m.role === 'user' && String(m.content).includes('排队的第二条')), '排队消息应落库')
       } finally {
-        await server.close()
-        await bindTask(app, '主任务改名', { model_id: '' })
+        await app.store('agents.save', { list: agents })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
       }
     }
   },
   {
     name: '排队消息可取消；停止时队列回写到输入框',
     async run(app) {
-      const first = Array.from({ length: 12 }, (_, i) => `慢${i + 1}`)
-      const server = await startFakeAI({ delay: 200, respond: (parsed, index) => (index === 1 ? first : ['回声']) })
+      const SLOW_FIXTURE = fileURLToPath(new URL('../fixtures/fake-slow-agent.cjs', import.meta.url))
+      const agents = JSON.parse(await app.store('settings.get', { key: 'agents', dflt: '[]' }))
+      const slow = { id: 'fake-slow', name: '慢速执行体', kind: 'cli', where: 'auto', cmd: `node "${SLOW_FIXTURE}" {prompt}` }
+      await app.store('agents.save', { list: [...agents.filter((a) => a.id !== 'fake-slow'), slow] })
       try {
-        const setup = await setupProviderModel(app, { url: server.url, name: '队列停止提供方' })
-        await bindTask(app, '主任务改名', { agent_id: 'builtin', model_id: setup.mid })
+        await bindTask(app, '主任务改名', { agent_id: 'fake-slow', model_id: '' })
         await selectTask(app, '主任务改名')
         await openAiTab(app)
         await sendChat(app, '停止队列第一条')
@@ -1003,34 +996,25 @@ export default [
         await app.waitFor(`document.querySelector('#chatInput').value.includes('排队甲')`, 5000, '停止后队列回写输入框')
         await app.waitFor(`!document.querySelector('#chatQueue.on')`, 5000, '停止后队列清空')
       } finally {
-        await server.close()
-        await bindTask(app, '主任务改名', { model_id: '' })
+        await app.store('agents.save', { list: agents })
+        await bindTask(app, '主任务改名', { agent_id: 'claude-code', model_id: '' })
       }
     }
   },
   {
     name: '跨任务询问：@@ASK 协议作答，标记不外泄',
     async run(app) {
-      const server = await startFakeAI({
-        delay: 20,
-        respond(parsed) {
-          const msgs = (parsed && parsed.messages) || []
-          const sys = String((msgs[0] && msgs[0].content) || '')
-          const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
-          const lu = lastUser ? String(lastUser.content || '') : ''
-          if (sys.includes('当前任务「资料库B」')) return ['关键配置：答案是42。']
-          if (lu.includes('跨任务询问结果')) return ['根据资料库B，答案是42。']
-          return ['我需要确认一下：@@ASK{"task":"资料库B","q":"关键配置是什么"}@@']
-        }
-      })
-      const setup = await setupProviderModel(app, { url: server.url, name: '跨任务提供方' })
+      const ASK_FIXTURE = fileURLToPath(new URL('../fixtures/fake-ask-agent.cjs', import.meta.url))
+      const agents = JSON.parse(await app.store('settings.get', { key: 'agents', dflt: '[]' }))
+      const ask = { id: 'fake-ask', name: '问询执行体', kind: 'cli', where: 'auto', cmd: `node "${ASK_FIXTURE}" {prompt}` }
+      await app.store('agents.save', { list: [...agents.filter((a) => a.id !== 'fake-ask'), ask] })
       let a = null
       let b = null
       try {
         a = await createTaskUI(app, { name: '问询方A', type: 'work' })
         b = await createTaskUI(app, { name: '资料库B', type: 'work' })
-        await app.store('tasks.update', { id: a.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
-        await app.store('tasks.update', { id: b.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
+        await app.store('tasks.update', { id: a.id, patch: { agent_id: 'fake-ask', model_id: '' } })
+        await app.store('tasks.update', { id: b.id, patch: { agent_id: 'fake-ask', model_id: '' } })
         const init = await app.invoke('chat', 'init', { taskId: a.id })
         const sent = await app.invoke('chat', 'send', { taskId: a.id, sessionId: init.session.id, text: '请告诉我关键配置' })
         await app.waitFor(`(async () => {
@@ -1048,10 +1032,9 @@ export default [
         const initB = await app.invoke('chat', 'init', { taskId: b.id })
         assert.ok((initB.sessions || []).every((s) => s.kind !== 'ask'), 'init 不应暴露 ask 会话')
       } finally {
-        await server.close()
+        await app.store('agents.save', { list: agents })
         try { if (a) await app.store('tasks.delete', { id: a.id }) } catch {}
         try { if (b) await app.store('tasks.delete', { id: b.id }) } catch {}
-        try { await app.store('providers.delete', { id: setup.pid }) } catch {}
       }
     }
   },
@@ -1061,27 +1044,17 @@ export default [
     // 修复后应按括号配平恢复出合法对象，照常询问并接续作答。
     name: '跨任务询问：@@ASK 标记多一个 } 且含花括号时仍能解析并作答',
     async run(app) {
-      const server = await startFakeAI({
-        delay: 20,
-        respond(parsed) {
-          const msgs = (parsed && parsed.messages) || []
-          const sys = String((msgs[0] && msgs[0].content) || '')
-          const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
-          const lu = lastUser ? String(lastUser.content || '') : ''
-          if (sys.includes('当前任务「资料库M2」')) return ['关键配置：答案是42。']
-          if (lu.includes('跨任务询问结果')) return ['根据资料库M2，答案是42。']
-          // 故意：对象后多写一个 }（…"}}@@），且 q 里含 {值} 花括号
-          return ['我需要确认一下：@@ASK{"task":"资料库M2","q":"关键配置{值}是什么？"}}@@']
-        }
-      })
-      const setup = await setupProviderModel(app, { url: server.url, name: '畸形标记提供方' })
+      const ASK_FIXTURE = fileURLToPath(new URL('../fixtures/fake-ask-agent.cjs', import.meta.url))
+      const agents = JSON.parse(await app.store('settings.get', { key: 'agents', dflt: '[]' }))
+      const ask = { id: 'fake-ask', name: '问询执行体', kind: 'cli', where: 'auto', cmd: `node "${ASK_FIXTURE}" {prompt}` }
+      await app.store('agents.save', { list: [...agents.filter((a) => a.id !== 'fake-ask'), ask] })
       let a = null
       let b = null
       try {
         a = await createTaskUI(app, { name: '问询方M', type: 'work' })
         b = await createTaskUI(app, { name: '资料库M2', type: 'work' })
-        await app.store('tasks.update', { id: a.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
-        await app.store('tasks.update', { id: b.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
+        await app.store('tasks.update', { id: a.id, patch: { agent_id: 'fake-ask', model_id: '' } })
+        await app.store('tasks.update', { id: b.id, patch: { agent_id: 'fake-ask', model_id: '' } })
         const init = await app.invoke('chat', 'init', { taskId: a.id })
         const sent = await app.invoke('chat', 'send', { taskId: a.id, sessionId: init.session.id, text: '请告诉我关键配置' })
         await app.waitFor(`(async () => {
@@ -1096,10 +1069,9 @@ export default [
         const bSessions = await app.store('sessions.list', { taskId: b.id })
         assert.ok(bSessions.some((s) => s.kind === 'ask'), '目标任务应创建隐藏 ask 会话（说明真的问到了）')
       } finally {
-        await server.close()
+        await app.store('agents.save', { list: agents })
         try { if (a) await app.store('tasks.delete', { id: a.id }) } catch {}
         try { if (b) await app.store('tasks.delete', { id: b.id }) } catch {}
-        try { await app.store('providers.delete', { id: setup.pid }) } catch {}
       }
     }
   },
@@ -1122,19 +1094,10 @@ export default [
   {
     name: '分层询问清单：本组带完整简介+关键信息名称，其他组带组简介（含各任务一句话说明）',
     async run(app) {
-      let reqSeen = ''
+      // 仅用于生成组简介（chatStream 直连默认模型）；当前任务本身走 claude-code 回声。
       const server = await startFakeAI({
         delay: 10,
-        respond(parsed) {
-          const msgs = (parsed && parsed.messages) || []
-          const sys = String((msgs[0] && msgs[0].content) || '')
-          if (sys.includes('分组简介生成器')) {
-            return ['【组简介】\nB组负责集中存放资料\n【任务】\n- 资料库B：存放关键配置与账号']
-          }
-          // 跨任务清单现在拼在最后一条用户消息里（而非 system），抓全量请求文本断言
-          reqSeen = msgs.map((m) => String(m.content || '')).join('\n')
-          return ['收到。']
-        }
+        chunks: ['【组简介】\nB组负责集中存放资料\n【任务】\n- 资料库B：存放关键配置与账号']
       })
       const setup = await setupProviderModel(app, { url: server.url, name: '分层提供方' })
       let gA = null
@@ -1148,7 +1111,7 @@ export default [
         cur = await createTaskUI(app, { name: '当前任务', type: 'code' })
         sib = await createTaskUI(app, { name: 'A组兄弟', type: 'work' })
         tB = await createTaskUI(app, { name: '资料库B', type: 'work' })
-        await app.store('tasks.update', { id: cur.id, patch: { group_id: gA.id, agent_id: 'builtin', model_id: setup.mid } })
+        await app.store('tasks.update', { id: cur.id, patch: { group_id: gA.id, agent_id: 'claude-code', model_id: '' } })
         await app.store('tasks.update', {
           id: sib.id,
           patch: { group_id: gA.id, brief: '负责A组兄弟的完整简介内容', meta: JSON.stringify({ keyinfoNames: ['数据库账号', '接口密钥'] }) }
@@ -1167,11 +1130,16 @@ export default [
           return !!(r && r.status !== 'running')
         })()`, 30000, '当前任务运行结束')
 
-        assert.ok(reqSeen.includes('【本组'), '应含本组分区：' + reqSeen)
-        assert.ok(reqSeen.includes('A组兄弟：负责A组兄弟的完整简介内容'), '本组兄弟应带完整简介')
-        assert.ok(reqSeen.includes('掌握：数据库账号、接口密钥'), '本组兄弟应带关键信息名称（仅名称）')
-        assert.ok(reqSeen.includes('【其他组】'), '应含其他组分区')
-        assert.ok(reqSeen.includes('资料库B：存放关键配置'), '其他组应带组简介含各任务一句话说明')
+        // 当前任务走 claude-code（假 claude 会回声完整提示词），跨任务清单已并入用户消息尾部，
+        // 从落库的助手消息（回声）里断言本组/其他组的分层内容。
+        const curMsgs = await app.store('messages.list', { taskId: cur.id })
+        const xs = curMsgs.filter((m) => m.role === 'assistant' && ((m.kind || 'text') === 'text'))
+        const echo = String(xs[xs.length - 1] && xs[xs.length - 1].content)
+        assert.ok(echo.includes('【本组'), '应含本组分区：' + echo)
+        assert.ok(echo.includes('A组兄弟：负责A组兄弟的完整简介内容'), '本组兄弟应带完整简介')
+        assert.ok(echo.includes('掌握：数据库账号、接口密钥'), '本组兄弟应带关键信息名称（仅名称）')
+        assert.ok(echo.includes('【其他组】'), '应含其他组分区')
+        assert.ok(echo.includes('资料库B：存放关键配置'), '其他组应带组简介含各任务一句话说明')
       } finally {
         await server.close()
         try { if (cur) await app.store('tasks.delete', { id: cur.id }) } catch {}
@@ -1186,41 +1154,37 @@ export default [
   {
     name: '回合结束记录输入/输出/缓存 token 统计并落盘',
     async run(app) {
-      const server = await startFakeAI({
-        delay: 10,
-        chunks: ['答复内容'],
-        usage: { prompt_tokens: 1200, completion_tokens: 340, total_tokens: 1540, prompt_tokens_details: { cached_tokens: 900 } }
-      })
-      const setup = await setupProviderModel(app, { url: server.url, name: '统计提供方' })
       let t = null
+      let init = null
+      let sent = null
       try {
         t = await createTaskUI(app, { name: '统计任务', type: 'work' })
-        await app.store('tasks.update', { id: t.id, patch: { agent_id: 'builtin', model_id: setup.mid } })
-        const init = await app.invoke('chat', 'init', { taskId: t.id })
-        const sent = await app.invoke('chat', 'send', { taskId: t.id, sessionId: init.session.id, text: '你好' })
+        await app.store('tasks.update', { id: t.id, patch: { agent_id: 'claude-code', model_id: '' } })
+        init = await app.invoke('chat', 'init', { taskId: t.id })
+        sent = await app.invoke('chat', 'send', { taskId: t.id, sessionId: init.session.id, text: '你好' })
         await app.waitFor(`(async () => {
           const r = await window.zzwork.invoke('store', 'runs.get', { id: ${JSON.stringify(sent.runId)} })
           return !!(r && r.status !== 'running')
         })()`, 30000, '运行结束')
+        // 假 claude 的 result 帧：input 12 + cache_read 500 + cache_create 100 = 612；output 34；缓存 500
         const run = await app.store('runs.get', { id: sent.runId })
-        assert.equal(Number(run.input_tokens), 1200, '输入 token')
-        assert.equal(Number(run.output_tokens), 340, '输出 token')
-        assert.equal(Number(run.cached_tokens), 900, '缓存 token')
+        assert.equal(Number(run.input_tokens), 612, '输入 token')
+        assert.equal(Number(run.output_tokens), 34, '输出 token')
+        assert.equal(Number(run.cached_tokens), 500, '缓存 token')
         // 会话累计：input+output 应可在 runs.list 聚合
         const runs = await app.store('runs.list', { taskId: t.id, sessionId: init.session.id })
         const total = (runs || []).reduce((n, r) => n + ((r.input_tokens || 0) + (r.output_tokens || 0) || (r.tokens || 0)), 0)
-        assert.equal(total, 1540, '会话累计 token')
+        assert.equal(total, 646, '会话累计 token')
         // 助手消息 meta 落盘，刷新后仍可显示
         const msgs = await app.store('messages.list', { taskId: t.id })
-        const last = [...msgs].reverse().find((m) => m.role === 'assistant')
+        const xs = msgs.filter((m) => m.role === 'assistant' && ((m.kind || 'text') === 'text'))
+        const last = xs[xs.length - 1]
         const meta = typeof last.meta === 'string' ? JSON.parse(last.meta) : last.meta
-        assert.equal(Number(meta.inputTokens), 1200, '消息输入 token')
-        assert.equal(Number(meta.outputTokens), 340, '消息输出 token')
-        assert.equal(Number(meta.cachedTokens), 900, '消息缓存 token')
+        assert.equal(Number(meta.inputTokens), 612, '消息输入 token')
+        assert.equal(Number(meta.outputTokens), 34, '消息输出 token')
+        assert.equal(Number(meta.cachedTokens), 500, '消息缓存 token')
       } finally {
-        await server.close()
         try { if (t) await app.store('tasks.delete', { id: t.id }) } catch {}
-        try { await app.store('providers.delete', { id: setup.pid }) } catch {}
       }
     }
   },

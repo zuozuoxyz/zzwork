@@ -15,6 +15,8 @@ export const lspapi = (method, payload) => invoke('lsp', method, payload || {})
 export const updateapi = (method, payload) => invoke('update', method, payload || {})
 export const share = (method, payload) => invoke('share', method, payload || {})
 export const notes = (method, payload) => invoke('notes', method, payload || {})
+export const auth = (method, payload) => invoke('auth', method, payload || {})
+export const onboard = (method, payload) => invoke('onboard', method, payload || {})
 
 export const onChatEvent = (cb) => zz.on('chat:event', cb)
 export const onUpdateEvent = (cb) => zz.on('update:event', cb)

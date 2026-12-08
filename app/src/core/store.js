@@ -11,7 +11,7 @@ function setFileStore(adapter) { fileStore = adapter }
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT DEFAULT '', brief TEXT DEFAULT '', brief_at TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, name TEXT NOT NULL, group_id TEXT, type TEXT DEFAULT 'work',
-  status TEXT DEFAULT 'active', scope TEXT DEFAULT 'long', path TEXT NOT NULL, agent_id TEXT DEFAULT 'builtin', meta TEXT DEFAULT '{}',
+  status TEXT DEFAULT 'active', scope TEXT DEFAULT 'long', path TEXT NOT NULL, agent_id TEXT DEFAULT 'claude-code', meta TEXT DEFAULT '{}',
   brief TEXT DEFAULT '', brief_at TEXT DEFAULT '', deleted_at TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, role TEXT NOT NULL,
   content TEXT NOT NULL, session_id TEXT DEFAULT '', kind TEXT DEFAULT 'text', run_id TEXT DEFAULT '',
@@ -46,10 +46,7 @@ CREATE TABLE IF NOT EXISTS task_mcp (task_id TEXT NOT NULL, mcp_id TEXT NOT NULL
 
 // 默认执行体：where=auto 表示跟随任务目录所在环境（本地/WSL/SSH）
 const { KNOWN_AGENTS } = require('./agentRunner')
-const DEFAULT_AGENTS = [
-  { id: 'builtin', name: '内置模型聊天', kind: 'builtin', where: 'local', cmd: '' },
-  ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name, kind: 'cli', where: 'auto', cmd: a.cmd })),
-]
+const DEFAULT_AGENTS = KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name, kind: 'cli', where: 'auto', cmd: a.cmd }))
 
 function now() { return new Date().toISOString() }
 
@@ -167,7 +164,7 @@ function migrate(db, log) {
   if (has('projects') && cnt('tasks') === 0) {
     const t = now()
     db.prepare(`INSERT OR IGNORE INTO tasks (id,name,group_id,type,status,path,agent_id,meta,created_at,updated_at)
-      SELECT id,name,group_id,'code',COALESCE(NULLIF(status,'archived'),'active'),COALESCE(path,''),'builtin','{}',COALESCE(created_at,?),COALESCE(updated_at,?) FROM projects`).run(t, t)
+      SELECT id,name,group_id,'code',COALESCE(NULLIF(status,'archived'),'active'),COALESCE(path,''),'claude-code','{}',COALESCE(created_at,?),COALESCE(updated_at,?) FROM projects`).run(t, t)
     log && log('[zzwork] 已迁移 projects → tasks')
   }
   if (!db.prepare("SELECT value FROM settings WHERE key='agents'").get()) {
@@ -186,6 +183,16 @@ function migrate(db, log) {
       }
     }
   } catch {}
+  // 内置模型聊天引擎已移除：清理旧库里残留的 builtin 执行体与任务绑定，统一改走 CLI
+  try {
+    const row = db.prepare("SELECT value FROM settings WHERE key='agents'").get()
+    const cur = JSON.parse(row.value)
+    if (Array.isArray(cur) && cur.some((a) => a.id === 'builtin')) {
+      db.prepare("UPDATE settings SET value=? WHERE key='agents'").run(JSON.stringify(cur.filter((a) => a.id !== 'builtin')))
+      log && log('[zzwork] 已移除内置执行体')
+    }
+  } catch {}
+  try { db.prepare("UPDATE tasks SET agent_id='claude-code' WHERE agent_id='builtin'").run() } catch {}
   // 默认本地环境（只建一次）
   if (db.prepare('SELECT COUNT(*) c FROM environments').get().c === 0) {
     const t = now()
@@ -207,6 +214,23 @@ function makeStore(log) {
   const S = {
     kind: h.kind,
     dbPath: h.path,
+
+    // 导出一致性快照：SQLite 走在线备份（含未落盘的 WAL），JSON 回退直接复制
+    snapshotTo(dest) {
+      if (h.kind === 'sqlite') {
+        if (typeof h.db.backup === 'function') return h.db.backup(dest).then(() => dest)
+        // 兜底：先 checkpoint 再整文件复制
+        try { h.db.pragma('wal_checkpoint(TRUNCATE)') } catch {}
+        fs.copyFileSync(h.path, dest)
+        return Promise.resolve(dest)
+      }
+      fs.copyFileSync(h.path, dest)
+      return Promise.resolve(dest)
+    },
+    // 导入前释放句柄（之后由调用方替换文件并重启进程）
+    close() {
+      if (h.kind === 'sqlite') { try { h.db.close() } catch {} }
+    },
 
     // ---- settings ----
     getSetting(key, dflt) {
@@ -311,7 +335,7 @@ function makeStore(log) {
       const id = uuid(), t = now()
       const meta = typeof dto.meta === 'string' ? dto.meta : JSON.stringify(dto.meta || {})
       const cols = { id, name: dto.name, group_id: dto.groupId || null, type: dto.type || 'work',
-        status: dto.status || 'active', scope: dto.scope || 'long', path: dto.path, agent_id: dto.agentId || 'builtin',
+        status: dto.status || 'active', scope: dto.scope || 'long', path: dto.path, agent_id: dto.agentId || 'claude-code',
         model_id: dto.modelId || '', meta, created_at: t, updated_at: t }
       if (h.kind === 'sqlite') {
         h.db.prepare(`INSERT INTO tasks (id,name,group_id,type,status,scope,path,agent_id,model_id,meta,created_at,updated_at)
@@ -626,7 +650,7 @@ function makeStore(log) {
       }
     },
 
-    // ---- models（内置聊天用）----
+    // ---- models（provider/模型配置，供 CLI 与辅助补全使用）----
     listModels() {
       if (h.kind === 'sqlite') return h.db.prepare('SELECT * FROM models ORDER BY is_default DESC,created_at').all()
       return h.data.models

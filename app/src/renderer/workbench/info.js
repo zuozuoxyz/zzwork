@@ -237,8 +237,8 @@ export async function renderInfo() {
   const det = state.detected[envDesc.key]
   if (!det) ensureDetected(envDesc, task.id)
   const detectedIds = det ? det.list.filter((a) => a.ok).map((a) => a.id) : null
-  const allAgents = state.agents.length ? state.agents : [{ id: 'builtin', name: '内置模型聊天', kind: 'builtin' }]
-  const visibleAgents = allAgents.filter((a) => a.kind === 'external' || a.kind === 'builtin' || !detectedIds || detectedIds.includes(a.id))
+  const allAgents = state.agents.length ? state.agents : [{ id: 'claude-code', name: 'Claude Code', kind: 'cli' }]
+  const visibleAgents = allAgents.filter((a) => a.kind === 'external' || !detectedIds || detectedIds.includes(a.id))
   const curAgent = allAgents.find((a) => a.id === task.agent_id) || null
   const agentMissing = !!(detectedIds && curAgent && !visibleAgents.includes(curAgent))
   if (agentMissing) visibleAgents.push(curAgent)
@@ -300,7 +300,7 @@ export async function renderInfo() {
             ${visibleAgents.map((a) => `<option value="${esc(a.id)}" ${a.id === agent.id ? 'selected' : ''}>${esc(a.name)}${agentMissing && a.id === task.agent_id ? '（未识别）' : ''}</option>`).join('')}
           </select>
         </div></div>
-        <div class="cell"><div class="k">模型（内置聊天）</div><div class="v">
+        <div class="cell"><div class="k">模型</div><div class="v">
           <select class="sel2" id="modelSel">
             <option value="" ${cur ? '' : 'selected'}>（默认：${dflt ? esc(dflt.name) : '未配置'}）</option>
             ${modelGroups}
@@ -360,7 +360,7 @@ export async function renderInfo() {
           : `<span style="color:var(--faint);font-size:10px">正在识别环境执行体…</span>`}
         ${agentMissing ? `<span style="color:var(--warn);font-size:10px">当前执行体未在该环境识别到，请切换</span>` : ''}
         </div></div>
-      <div class="cell"><div class="k">模型（内置聊天）</div><div class="v">
+      <div class="cell"><div class="k">模型</div><div class="v">
         <select class="sel2" id="modelSel">
           <option value="" ${cur ? '' : 'selected'}>（默认：${dflt ? esc(dflt.name) : '未配置'}）</option>
           ${modelGroups}

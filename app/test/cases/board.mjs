@@ -5,6 +5,8 @@ import { startFakeAI, sleep } from '../harness.mjs'
 import { createTaskUI, selectTask } from './_helpers.mjs'
 
 const ctx = { ready: false, modelId: '', server: null }
+// 内置聊天引擎已移除，所有执行统一走 CLI（假 claude）。模型配置仅供自动命名等直连补全使用。
+const AGENT = 'claude-code'
 
 // 1x1 PNG，用于构造图片附件
 const PNG_1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
@@ -33,7 +35,7 @@ async function ensureAI(app) {
   const m = (await app.store('models.list')).find((x) => x.name === '看板测试模型')
   ctx.modelId = m && m.id
   await app.invoke('secrets', 'set', { key: 'zzwork.key.provider.' + pid, value: 'sk-board' })
-  await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
+  await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
   ctx.ready = true
 }
 
@@ -66,14 +68,14 @@ async function dragCard(app, id, col) {
 
 export default [
   {
-    name: '看板入口位于项目与环境之间',
+    name: '看板入口位于项目与笔记之间',
     async run(app) {
       await app.click('.abi[data-view="projects"]')
       const order = await app.call(() => [...document.querySelectorAll('.abi[data-view]')].map((b) => b.getAttribute('data-view')))
       const p = order.indexOf('projects')
       const b = order.indexOf('board')
-      const e = order.indexOf('envs')
-      assert.ok(p >= 0 && b > p && e > b, '看板应位于项目与环境之间：' + JSON.stringify(order))
+      const n = order.indexOf('notes')
+      assert.ok(p >= 0 && b > p && n > b, '看板应位于项目与笔记之间：' + JSON.stringify(order))
       await app.click('.abi[data-view="board"]')
       await app.waitFor(() => document.querySelector('#pane-board').classList.contains('on'), 5000, '看板 pane 打开')
     }
@@ -112,14 +114,14 @@ export default [
       assert.ok(opts.includes(''), '执行体应有「自动」选项：' + JSON.stringify(opts))
       for (const v of opts.filter(Boolean)) assert.ok(okIds.has(v), '执行体选项应为本机可用执行体，发现不可用项：' + v)
       // 通过 IPC 保存并回读
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: ['s1'], mcpExclude: ['m1'] })
+      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: ['s1'], mcpExclude: ['m1'] })
       const cfg = await app.invoke('board', 'config')
       assert.equal(cfg.model_id, ctx.modelId)
-      assert.equal(cfg.agent_id, 'builtin')
+      assert.equal(cfg.agent_id, AGENT)
       assert.deepEqual(cfg.skillExclude, ['s1'])
       assert.deepEqual(cfg.mcpExclude, ['m1'])
       // 复位为不裁剪，避免影响后续用例
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
+      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
     }
   },
   {
@@ -127,16 +129,16 @@ export default [
     async run(app) {
       await ensureAI(app)
       // 看板执行体配置为 claude-code
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'claude-code', skillExclude: [], mcpExclude: [] })
-      // 造一张残留 agent_id='builtin' 的卡片
+      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
       const card = await app.invoke('board', 'create', { title: '执行体覆盖', content: '应以 claude-code 作答' })
+      // 内置引擎已移除：新建卡片默认落 claude-code
       const c0 = (await boardList(app)).find((x) => x.id === card.id)
-      assert.equal(c0.agent_id, 'builtin', '新建卡片默认落 builtin')
+      assert.equal(c0.agent_id, 'claude-code', '新建卡片默认落 claude-code')
+      // 模拟旧库残留 agent_id='builtin' 的卡片
+      await app.store('tasks.update', { id: card.id, patch: { agent_id: 'builtin' } })
       // 打开任务时解析到的执行体应为配置的 claude-code，而非残留的 builtin
       const info = await app.invoke('chat', 'init', { taskId: card.id })
       assert.equal(info.agentId, 'claude-code', '看板卡片应使用配置的 claude-code，而非残留 builtin')
-      // 收尾：复位为 builtin（假 AI 路径）
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
     }
   },
   {
@@ -155,20 +157,17 @@ export default [
         const c = l.find((x) => x.id === ${JSON.stringify(card.id)})
         return !!(c && c.status === 'review')
       })()`, 25000, '看板任务应直接完成并进入待审核，而非卡在 AskUserQuestion')
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
+      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
     }
   },
   {
     name: '手动停止进行中卡片：终止运行并转入待审核（回归）',
     async run(app) {
-      const slow = await startFakeAI({ delay: 5000, respond: () => ['慢速作答不应阻塞停止'] })
+      await ensureAI(app)
       try {
-        const pid = await app.store('providers.upsert', { provider: { name: '慢速看板提供方', type: 'openai_compatible', base_url: slow.url } })
-        await app.store('models.upsert', { model: { name: '慢速看板模型', model_id: 'board-slow', type: 'openai_compatible', base_url: slow.url, provider_id: pid, is_default: 0 } })
-        const slowModel = ((await app.store('models.list')).find((x) => x.name === '慢速看板模型') || {}).id
-        await app.invoke('secrets', 'set', { key: 'zzwork.key.provider.' + pid, value: 'sk-slow' })
-        await app.invoke('board', 'saveConfig', { model_id: slowModel, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
-        const card = await app.invoke('board', 'create', { title: '可停止任务', content: '这是一个可以手动停止的慢任务' })
+        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
+        // [[SLOW]] 让假 claude 延迟收尾，给测试留出「进行中可停止」的窗口
+        const card = await app.invoke('board', 'create', { title: '可停止任务', content: '[[SLOW]]这是一个可以手动停止的慢任务' })
         const started = await app.invoke('board', 'start', { id: card.id })
         assert.ok(started.runId, '应启动一个运行')
         await app.waitFor(`(async () => {
@@ -182,8 +181,7 @@ export default [
         const c = (await boardList(app)).find((x) => x.id === card.id)
         assert.equal(c.status, 'review', '停止后卡片应转入待审核')
       } finally {
-        try { await slow.close() } catch {}
-        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
+        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
       }
     }
   },
@@ -439,7 +437,7 @@ export default [
       await app.waitFor(`[...document.querySelectorAll('.bcol[data-col="review"] .bcard')].some((e) => e.textContent.includes('方案评审'))`, 8000, '卡片渲染在待审核列')
 
       let msgs = await app.store('messages.list', { taskId: card.id, sessionId: started.sessionId })
-      assert.ok(msgs.some((m) => m.role === 'assistant' && String(m.content).includes('作答')), 'AI 应作答')
+      assert.ok(msgs.some((m) => m.role === 'assistant' && String(m.content).includes('CLAUDE-FAKE')), 'AI 应作答')
       const before = msgs.length
 
       // 追问：立刻回到进行中，作答完成后再次回到待审核
@@ -451,7 +449,7 @@ export default [
       assert.equal(reviewed2.status, 'review', '追问作答完成后应回到待审核')
       msgs = await app.store('messages.list', { taskId: card.id, sessionId: started.sessionId })
       assert.ok(msgs.length > before, '追问应新增消息')
-      assert.ok(msgs.some((m) => String(m.content).includes('追问的回答')), '追问应得到回答')
+      assert.ok(msgs.some((m) => String(m.content).includes('下一步怎么做')), '追问应得到回答')
 
       // 审核通过 → 已完成
       await app.invoke('board', 'finish', { id: card.id })
@@ -483,80 +481,62 @@ export default [
     name: '打开卡片：实时显示思考过程（与 AI 对话一致）',
     async run(app) {
       await ensureAI(app)
-      // 专用慢速假 AI：先输出思考，再流式作答
-      const server = await startFakeAI({ thinking: ['先分析需求'], chunks: ['这是', '最终答复'], delay: 300 })
-      const pid = await app.store('providers.upsert', {
-        provider: { name: '思考提供方', type: 'openai_compatible', base_url: server.url }
-      })
-      await app.store('models.upsert', {
-        model: { name: '思考模型', model_id: 'think-1', type: 'openai_compatible', base_url: server.url, provider_id: pid, is_default: 0 }
-      })
-      const m = (await app.store('models.list')).find((x) => x.name === '思考模型')
-      await app.invoke('secrets', 'set', { key: 'zzwork.key.provider.' + pid, value: 'sk-think' })
-      await app.invoke('board', 'saveConfig', { model_id: m.id, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
-
-      const card = await app.invoke('board', 'create', { title: '思考任务', content: '需要先思考' })
-      await app.invoke('board', 'start', { id: card.id })
-      // 打开卡片弹窗（进行中，实时订阅）
-      await app.click('.abi[data-view="board"]')
-      await app.waitFor(() => !!document.querySelector('.boardcols'), 8000, '看板网格')
-      await app.waitFor(`[...document.querySelectorAll('.bcard')].some(e=>e.textContent.includes('思考任务'))`, 8000, '卡片出现')
-      await app.call(() => {
-        const c = [...document.querySelectorAll('.bcard')].find((e) => e.textContent.includes('思考任务'))
-        if (c) c.click()
-        return true
-      })
-      // 弹窗内出现思考块（实时/快照），并流式显示作答内容
-      await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bthink .bthink-t')].some(e=>e.textContent.includes('先分析需求'))`, 15000, '思考过程显示')
-      await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bmsg.a .md')].some(e=>e.textContent.includes('最终答复'))`, 15000, '作答内容实时显示')
-      // 收尾：关闭弹窗、恢复看板配置
-      await app.call(() => { document.querySelectorAll('.zz-modal-mask').forEach((x) => x.remove()); return true })
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
-      try { await server.close() } catch {}
+      try {
+        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
+        // [[SLOW]] 让假 claude 延迟收尾，保证弹窗打开时 run 仍在进行中、可实时看到思考与作答
+        const card = await app.invoke('board', 'create', { title: '思考任务', content: '[[SLOW]]需要先思考' })
+        await app.invoke('board', 'start', { id: card.id })
+        // 打开卡片弹窗（进行中，实时订阅）
+        await app.click('.abi[data-view="board"]')
+        await app.waitFor(() => !!document.querySelector('.boardcols'), 8000, '看板网格')
+        await app.waitFor(`[...document.querySelectorAll('.bcard')].some(e=>e.textContent.includes('思考任务'))`, 8000, '卡片出现')
+        await app.call(() => {
+          const c = [...document.querySelectorAll('.bcard')].find((e) => e.textContent.includes('思考任务'))
+          if (c) c.click()
+          return true
+        })
+        // 弹窗内出现思考块（实时/快照），并流式显示作答内容（假 claude 先吐 thinking 再作答）
+        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bthink .bthink-t')].some(e=>e.textContent.includes('CLAUDE-THINK'))`, 15000, '思考过程显示')
+        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bmsg.a .md')].some(e=>e.textContent.includes('需要先思考'))`, 15000, '作答内容实时显示')
+      } finally {
+        await app.call(() => { document.querySelectorAll('.zz-modal-mask').forEach((x) => x.remove()); return true })
+        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
+      }
     }
   },
   {
     name: '打开进行中的卡片：应显示已流式生成的作答且无加载错误（回归）',
     async run(app) {
-      // 慢速作答：首段先流出，之后长时间静默，保证打开弹窗时 run 仍在进行中
-      const server = await startFakeAI({ chunks: ['第一段已作答', '第二段'], delay: 4000 })
-      const pid = await app.store('providers.upsert', {
-        provider: { name: '进行中提供方', type: 'openai_compatible', base_url: server.url }
-      })
-      await app.store('models.upsert', {
-        model: { name: '进行中模型', model_id: 'doing-1', type: 'openai_compatible', base_url: server.url, provider_id: pid, is_default: 0 }
-      })
-      const m = (await app.store('models.list')).find((x) => x.name === '进行中模型')
-      await app.invoke('secrets', 'set', { key: 'zzwork.key.provider.' + pid, value: 'sk-doing' })
-      await app.invoke('board', 'saveConfig', { model_id: m.id, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
+      await ensureAI(app)
+      try {
+        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
+        // [[PARTIALWAIT]]：首段先流出，之后静默数秒，保证打开弹窗时 run 仍在进行中
+        const card = await app.invoke('board', 'create', { title: '进行中卡片', content: '[[PARTIALWAIT]]慢速作答' })
+        const started = await app.invoke('board', 'start', { id: card.id })
+        const sid = started.sessionId
+        // 等到 run 已流出首段内容（此刻 live 快照非空、run 仍在进行中）
+        await app.waitFor(`(async () => {
+          const info = await window.zzwork.invoke('chat', 'init', { taskId: ${JSON.stringify(card.id)}, sessionId: ${JSON.stringify(sid)} })
+          return !!(info && info.live && String(info.live.content || '').includes('第一段'))
+        })()`, 15000, 'run 已流出首段内容')
 
-      const card = await app.invoke('board', 'create', { title: '进行中卡片', content: '慢速作答' })
-      const started = await app.invoke('board', 'start', { id: card.id })
-      const sid = started.sessionId
-      // 等到 run 已流出首段内容（此刻 live 快照非空、run 仍在进行中）
-      await app.waitFor(`(async () => {
-        const info = await window.zzwork.invoke('chat', 'init', { taskId: ${JSON.stringify(card.id)}, sessionId: ${JSON.stringify(sid)} })
-        return !!(info && info.live && String(info.live.content || '').includes('第一段'))
-      })()`, 15000, 'run 已流出首段内容')
+        // 打开看板并点击卡片（进行中）
+        await app.click('.abi[data-view="board"]')
+        await app.waitFor(() => !!document.querySelector('.boardcols'), 8000, '看板网格')
+        await app.call((t) => {
+          const c = [...document.querySelectorAll('.bcard')].find((e) => e.textContent.includes(t))
+          if (c) c.click()
+          return true
+        }, '进行中卡片')
 
-      // 打开看板并点击卡片（进行中）
-      await app.click('.abi[data-view="board"]')
-      await app.waitFor(() => !!document.querySelector('.boardcols'), 8000, '看板网格')
-      await app.call((t) => {
-        const c = [...document.querySelectorAll('.bcard')].find((e) => e.textContent.includes(t))
-        if (c) c.click()
-        return true
-      }, '进行中卡片')
-
-      // 关键断言：弹窗应立即显示已生成的作答内容（快照预载），且无加载错误
-      await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bmsg.a .md')].some((e) => e.textContent.includes('第一段'))`, 5000, '应显示已流式生成的作答')
-      const err = await app.call(() => { const e = document.querySelector('#bcMsgs .err'); return e ? e.textContent : '' })
-      assert.equal(err, '', '打开进行中卡片不应出现加载错误：' + err)
-
-      // 收尾：关闭弹窗、恢复看板配置
-      await app.call(() => { document.querySelectorAll('.zz-modal-mask').forEach((x) => x.remove()); return true })
-      await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: 'builtin', skillExclude: [], mcpExclude: [] })
-      try { await server.close() } catch {}
+        // 关键断言：弹窗应立即显示已生成的作答内容（快照预载），且无加载错误
+        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bmsg.a .md')].some((e) => e.textContent.includes('第一段'))`, 8000, '应显示已流式生成的作答')
+        const err = await app.call(() => { const e = document.querySelector('#bcMsgs .err'); return e ? e.textContent : '' })
+        assert.equal(err, '', '打开进行中卡片不应出现加载错误：' + err)
+      } finally {
+        await app.call(() => { document.querySelectorAll('.zz-modal-mask').forEach((x) => x.remove()); return true })
+        await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
+      }
     }
   },
   {

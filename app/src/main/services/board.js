@@ -103,7 +103,7 @@ function create(p) {
   const target = uniquePath(path.join(boardDir(), safeName(title)), S)
   return S.createTask({
     name: title, type: 'work', scope: 'board', status: 'todo', path: target,
-    agentId: 'builtin', meta: { content, attachments: sanitizeAtts(p && p.attachments) }
+    meta: { content, attachments: sanitizeAtts(p && p.attachments) }
   })
 }
 

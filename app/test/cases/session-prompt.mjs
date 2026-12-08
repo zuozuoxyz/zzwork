@@ -1,35 +1,10 @@
 import assert from 'node:assert/strict'
-import { startFakeAI, sleep } from '../harness.mjs'
+import { sleep } from '../harness.mjs'
 import { selectTask, ensureTask } from './_helpers.mjs'
-
-const ctx = { ready: false, modelId: '', server: null }
-
-async function ensureAI(app) {
-  if (ctx.ready) return
-  ctx.server = await startFakeAI({
-    delay: 40,
-    respond(body) {
-      const msgs = (body && body.messages) || []
-      const joined = msgs.map((m) => String(m.content || '')).join('\n')
-      if (joined.includes('发送测试')) return ['收到提示词：', '已按提示词执行。']
-      return ['好的。']
-    }
-  })
-  const pid = await app.store('providers.upsert', {
-    provider: { name: '会话提示词提供方', type: 'openai_compatible', base_url: ctx.server.url }
-  })
-  await app.store('models.upsert', {
-    model: { name: '会话提示词模型', model_id: 'sp-1', type: 'openai_compatible', base_url: ctx.server.url, provider_id: pid, is_default: 1 }
-  })
-  const m = (await app.store('models.list')).find((x) => x.name === '会话提示词模型')
-  ctx.modelId = m && m.id
-  await app.invoke('secrets', 'set', { key: 'zzwork.key.provider.' + pid, value: 'sk-sp' })
-  ctx.ready = true
-}
 
 async function ensureTaskWithModel(app, name) {
   const t = await ensureTask(app, name)
-  await app.store('tasks.update', { id: t.id, patch: { agent_id: 'builtin', model_id: ctx.modelId } })
+  await app.store('tasks.update', { id: t.id, patch: { agent_id: 'claude-code', model_id: '' } })
   return t
 }
 
@@ -53,7 +28,6 @@ export default [
   {
     name: '提示词发送：作为用户消息进入 AI 对话并落库',
     async run(app) {
-      await ensureAI(app)
       const t = await ensureTaskWithModel(app, '会话提示词任务')
       await selectTask(app, '会话提示词任务')
       await openSessionTab(app)
@@ -75,21 +49,20 @@ export default [
         const l = await window.zzwork.invoke('store','messages.list',{ taskId: ${JSON.stringify(t.id)} })
         return l.some(m => m.role==='user' && String(m.content).includes('发送测试'))
       })()`, 15000, '用户消息落库')
-      // AI 回复出现（过程与结果）
-      await app.waitFor(`[...document.querySelectorAll('#chatInner .msg.a .abody')].some(b=>b.textContent.includes('已按提示词执行'))`, 20000, 'AI 回复出现')
+      // AI 回复出现（过程与结果）——假 claude 回声完整提示词
+      await app.waitFor(`[...document.querySelectorAll('#chatInner .msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE'))`, 20000, 'AI 回复出现')
     }
   },
   {
     name: '对话记录：仅显示用户内容，点击查看过程与结果',
     async run(app) {
-      await ensureAI(app)
       await selectTask(app, '会话提示词任务')
       await openSessionTab(app)
       // 记录里展示用户发送的内容
       await app.waitFor(`[...document.querySelectorAll('#sessionHistory .shrow-u .shtext')].some(e=>e.textContent.includes('发送测试'))`, 10000, '对话记录显示用户内容')
       // 只显示用户内容：助手回复不应出现在记录里
       const histText = await app.call(() => (document.querySelector('#sessionHistory') || {}).textContent || '')
-      assert.ok(!histText.includes('已按提示词执行'), '对话记录仅显示用户内容')
+      assert.ok(!histText.includes('CLAUDE-FAKE'), '对话记录仅显示用户内容')
       // 长文本悬停显示完整内容
       const tip = await app.call(() => {
         const row = [...document.querySelectorAll('#sessionHistory .shrow-u')].find((e) => e.textContent.includes('发送测试'))
@@ -105,7 +78,7 @@ export default [
       await app.waitFor(`!!document.querySelector('.zz-modal.sd-modal')`, 8000, '点击记录弹出问答详情')
       await app.waitFor(`(() => {
         const b = document.querySelector('.zz-modal.sd-modal .sd-body')
-        return !!b && b.textContent.includes('发送测试') && b.textContent.includes('已按提示词执行')
+        return !!b && b.textContent.includes('发送测试') && b.textContent.includes('CLAUDE-FAKE')
       })()`, 8000, '详情含用户输入与过程结果')
       await app.click('.zz-modal.sd-modal [data-act="close"]')
       await app.waitGone('.zz-modal.sd-modal', 8000)
@@ -114,7 +87,6 @@ export default [
   {
     name: '提示词粘贴图片：生成附件并随发送进入 AI 对话',
     async run(app) {
-      await ensureAI(app)
       const t = await ensureTaskWithModel(app, '会话提示词图片任务')
       await selectTask(app, '会话提示词图片任务')
       await openSessionTab(app)
@@ -157,7 +129,6 @@ export default [
   {
     name: '提示词空格键可正常输入（画板激活时不被空格平移拦截）',
     async run(app) {
-      await ensureAI(app)
       const t = await ensureTaskWithModel(app, '会话提示词空格任务')
       await selectTask(app, '会话提示词空格任务')
       await openSessionTab(app)
@@ -186,7 +157,6 @@ export default [
   {
     name: '内联图片在任务切换后仍保留（不会退化为 [图片] 文字）',
     async run(app) {
-      await ensureAI(app)
       const t = await ensureTaskWithModel(app, '会话提示词持久任务')
       await selectTask(app, '会话提示词持久任务')
       await openSessionTab(app)
@@ -221,7 +191,6 @@ export default [
   {
     name: '提示词内联图片可点击放大查看',
     async run(app) {
-      await ensureAI(app)
       await ensureTaskWithModel(app, '会话提示词放大任务')
       await selectTask(app, '会话提示词放大任务')
       await openSessionTab(app)

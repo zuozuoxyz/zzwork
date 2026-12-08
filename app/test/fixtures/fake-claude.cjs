@@ -145,6 +145,35 @@ function emitMain(raw, imgs, imgInfo) {
     }, 800)
     return
   }
+  // [[STREAMSLOW]]：慢速逐片流式输出 12 段，便于测试「运行中手动停止」并验证半截内容被保留
+  if (rawText.indexOf('[[STREAMSLOW]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    const parts = Array.from({ length: 12 }, (_, i) => `片段${i + 1} `)
+    let i = 0
+    const iv = setInterval(() => {
+      if (i >= parts.length) {
+        clearInterval(iv)
+        out({ type: 'result', result: parts.join(''), session_id: 'fake-claude-session',
+          usage: { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+        return
+      }
+      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: parts[i] } } })
+      i++
+    }, 250)
+    return
+  }
+  // [[PARTIALWAIT]]：先流式吐出一段作答，静默若干秒后再补完并结束。
+  // 用于验证「打开仍在进行的卡片应显示已流式生成的内容」——吐完首段后 run 仍在进行中。
+  if (rawText.indexOf('[[PARTIALWAIT]]') >= 0) {
+    out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
+    out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '第一段已作答' } } })
+    setTimeout(() => {
+      out({ type: 'stream_event', event: { type: 'content_block_delta', index: 3, delta: { type: 'text_delta', text: '第二段' } } })
+      out({ type: 'result', result: '第一段已作答第二段', session_id: 'fake-claude-session',
+        usage: { input_tokens: 12, output_tokens: 34, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+    }, 5000)
+    return
+  }
   if (rawText.indexOf('[[ASK]]') >= 0) {
     // 触发一次 AskUserQuestion：等宿主回应 control_response 后再出结果
     out({

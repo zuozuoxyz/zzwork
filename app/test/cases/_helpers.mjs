@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 
+// 环境/Skills/MCP/模型已收进「设置」侧栏，通过设置页入口进入
+const CONFIG_ROW = { envs: '#setEnvsRow', skills: '#setSkillsRow', mcp: '#setMcpRow', models: '#setModelsRow' }
+
 export async function setView(app, name) {
+  if (CONFIG_ROW[name]) {
+    await app.click('#abSet')
+    await app.waitFor(() => !!document.querySelector('#panel-settings.on'), 5000, '设置侧栏打开')
+    await app.click(CONFIG_ROW[name])
+    await app.waitFor(`!!document.querySelector('#panel-${name}.on')`, 5000, '配置视图 ' + name)
+    return
+  }
   await app.click(`.abi[data-view="${name}"]`)
 }
 

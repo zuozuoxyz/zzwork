@@ -141,7 +141,6 @@ async function detect(envDesc) {
         ids: [],
         error: t.message,
         list: [
-          { id: 'builtin', name: '内置模型聊天', ok: true, pkg: '' },
           ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name || a.id, ok: false, pkg: a.pkg || '' }))
         ]
       }
@@ -156,12 +155,11 @@ async function detect(envDesc) {
       const raw = getStore().getSetting('zz:detect:' + env.id, '')
       if (raw) { const d = JSON.parse(raw); if (d && Array.isArray(d.list)) prev = d.list }
     } catch {}
-    if (prev && prev.some((a) => a.ok && a.id !== 'builtin')) {
+    if (prev && prev.some((a) => a.ok)) {
       return { ids: prev.filter((a) => a.ok).map((a) => a.id), list: prev, cached: true }
     }
   }
   const list = [
-    { id: 'builtin', name: '内置模型聊天', ok: true, pkg: '' },
     ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name || a.id, ok: ids.includes(a.id), pkg: a.pkg || '' }))
   ]
   persist(list)
@@ -178,14 +176,30 @@ function installResult(ok, code, out) {
   }
   return { ok, code, output: output.slice(-4000) }
 }
-function install(envDesc, agentId) {
-  const pkg = INSTALL_PKGS[agentId]
-  if (!pkg) return Promise.resolve({ ok: false, output: '该执行体暂不支持一键安装，请手动安装。' })
-  const env = buildEnv(envDesc)
-  const base = `npm install -g ${pkg}`
+function install(envDesc, agentId, opts) {
+  return installWithRetry(envDesc, agentId, opts && opts.proxy)
+}
+
+// 代理重试：直连安装失败（常见于内网/网络受限下载二进制）时，带上 net:proxy 再试一次。
+// npm 会读取 HTTP(S)_PROXY / npm_config_proxy；远端用 env 前缀注入后走补全 PATH 的 shell。
+function proxyEnv(proxy) {
+  const p = String(proxy || '').trim()
+  if (!p) return null
+  return {
+    HTTP_PROXY: p, HTTPS_PROXY: p, http_proxy: p, https_proxy: p,
+    npm_config_proxy: p, npm_config_https_proxy: p
+  }
+}
+function posixProxyPrefix(proxy) {
+  const p = String(proxy || '').trim()
+  if (!p) return ''
+  const q = p.replace(/'/g, "'\\''")
+  return `export HTTP_PROXY='${q}' HTTPS_PROXY='${q}' http_proxy='${q}' https_proxy='${q}' npm_config_proxy='${q}' npm_config_https_proxy='${q}'; `
+}
+function installAttempt(env, base, proxy) {
   if (env.kind === 'ssh') {
-    if (!env.config.host) return Promise.resolve({ ok: false, output: 'SSH 主机名无效' })
-    return runRemote(env, env.secret, envPathShell(base), 300000).then((r) => {
+    if (!env.config.host) return Promise.resolve({ ok: false, code: 1, output: 'SSH 主机名无效' })
+    return runRemote(env, env.secret, posixProxyPrefix(proxy) + envPathShell(base), 300000).then((r) => {
       if (r.ok) clearDetectCache()
       const out = String(r.stdout || '') + String(r.stderr || '')
       return installResult(r.ok, r.code, out || r.error || '')
@@ -193,9 +207,9 @@ function install(envDesc, agentId) {
   }
   if (env.kind === 'wsl') {
     const distro = /^[\w.-]+$/.test(String(env.config.distro || '')) ? env.config.distro : ''
-    if (!distro) return Promise.resolve({ ok: false, output: 'WSL 发行版名无效' })
+    if (!distro) return Promise.resolve({ ok: false, code: 1, output: 'WSL 发行版名无效' })
     return new Promise((resolve) => {
-      execFile('wsl.exe', ['-d', distro, '--', 'sh', '-c', envPathShell(base)],
+      execFile('wsl.exe', ['-d', distro, '--', 'sh', '-c', posixProxyPrefix(proxy) + envPathShell(base)],
         { timeout: 300000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
         (err, stdout, stderr) => {
           if (!err) clearDetectCache()
@@ -203,12 +217,29 @@ function install(envDesc, agentId) {
         })
     })
   }
+  const penv = proxyEnv(proxy)
   return new Promise((resolve) => {
-    exec(base, { timeout: 300000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (!err) clearDetectCache()
-        resolve(installResult(!err, err ? (err.code || 1) : 0, String(stdout || '') + String(stderr || '')))
-      })
+    exec(base, {
+      timeout: 300000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+      ...(penv ? { env: { ...process.env, ...penv } } : {})
+    }, (err, stdout, stderr) => {
+      if (!err) clearDetectCache()
+      resolve(installResult(!err, err ? (err.code || 1) : 0, String(stdout || '') + String(stderr || '')))
+    })
+  })
+}
+
+function installWithRetry(envDesc, agentId, proxy) {
+  const pkg = INSTALL_PKGS[agentId]
+  if (!pkg) return Promise.resolve({ ok: false, output: '该执行体暂不支持一键安装，请手动安装。' })
+  const env = buildEnv(envDesc)
+  const base = `npm install -g ${pkg}`
+  const px = String(proxy || '').trim()
+  return installAttempt(env, base, '').then(async (r) => {
+    if (r.ok || !px) return r
+    const r2 = await installAttempt(env, base, px)
+    if (r2.ok) return r2
+    return { ...r2, output: (String(r2.output || '') + '\n\n已用代理 ' + px + ' 重试，仍失败。').slice(-4000) }
   })
 }
 
@@ -250,7 +281,7 @@ module.exports = {
     ipcMain.handle('zz:env:scan', (_e, p) => scan(p || {}))
     ipcMain.handle('zz:env:detect', (_e, p) => detect(p || {}))
     ipcMain.handle('zz:env:test', (_e, p) => testConnection(buildEnv(p || {})))
-    ipcMain.handle('zz:env:install', (_e, p) => install(p || {}, p && p.agentId))
+    ipcMain.handle('zz:env:install', (_e, p) => install(p || {}, p && p.agentId, { proxy: p && p.proxy }))
     ipcMain.handle('zz:env:wsl', () => listWslDistros())
     ipcMain.handle('zz:env:home', (_e, p) => homeDir(p || {}))
     ipcMain.handle('zz:env:clearCache', () => { clearCache(); return true })

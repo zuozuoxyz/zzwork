@@ -139,12 +139,11 @@ export function renderEnvDetail(env) {
   const agentRows = det
     ? det.list.map((a) => `<div class="lrow">${ic('terminal', 14)}<span class="nm">${esc(a.name)}</span>
         <span class="meta">${a.ok ? '<span style="color:var(--ok)">✓ 已安装</span>' : '<span style="color:var(--faint)">未安装</span>'}
-        ${a.id === 'builtin' ? '<span class="pill b">内置</span>' : ''}
-        ${a.id === curDefault && a.ok && a.id !== 'builtin' ? '<span class="pill g">默认</span>' : ''}</span>
+        ${a.id === curDefault && a.ok ? '<span class="pill g">默认</span>' : ''}</span>
         ${!a.ok && a.pkg ? `<button class="btn sm" data-install="${esc(a.id)}" title="npm install -g ${esc(a.pkg)}">${ic('download', 11)} 安装</button>` : ''}</div>`).join('')
     : `<div class="hint">尚未检测。点击「刷新识别」检查 PATH 与常见安装目录。</div>`
   // 默认执行体下拉：优先已安装执行体；保留当前默认（即便未识别）以便看见并可清除
-  const okAgents = det ? det.list.filter((a) => a.ok) : [{ id: 'builtin', name: '内置模型聊天', ok: true }]
+  const okAgents = det ? det.list.filter((a) => a.ok) : []
   const defOpts = okAgents.map((a) => [a.id, a.name])
   if (curDefault && !defOpts.some((o) => o[0] === curDefault)) defOpts.push([curDefault, curDefault + '（未识别）'])
   const skillRows = skills.length ? skills.map((s) => `<div class="lrow">${ic('file-text', 14)}

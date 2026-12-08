@@ -192,7 +192,7 @@ function pickDefaultModel(S) {
 }
 
 const KNOWN_AGENT_BY_ID = new Map(KNOWN_AGENTS.map((a) => [a.id, a]))
-const FALLBACK_AGENT = { id: 'builtin', name: '内置模型聊天', kind: 'builtin', where: 'local', cmd: '' }
+const FALLBACK_AGENT = { id: 'claude-code', name: 'Claude Code', kind: 'cli', where: 'local', cmd: 'claude' }
 const DETECT_TTL = 10 * 60 * 1000
 
 const refreshingEnvs = new Set()
@@ -200,7 +200,7 @@ const refreshingEnvs = new Set()
 function persistEnvAgents(S, env, ids) {
   if (!env || !env.id) return
   const set = new Set(ids)
-  const list = [{ id: 'builtin', name: '内置模型聊天', ok: true, pkg: '' }]
+  const list = []
   for (const a of KNOWN_AGENTS) list.push({ id: a.id, name: a.name || a.id, ok: set.has(a.id), pkg: a.pkg || '' })
   try { S.setSetting('zz:detect:' + env.id, JSON.stringify({ list, at: Date.now() })) } catch {}
 }
@@ -257,7 +257,6 @@ async function envAgentIds(S, env, { blocking = true } = {}) {
 // 已知 CLI 只有确实装在目标环境里才可用；用户自定义命令（cmd 被改过）一律照常尝试
 function agentUsable(agent, available) {
   if (!agent) return false
-  if (agent.kind === 'builtin') return true
   if (agent.kind === 'external') return true
   const known = KNOWN_AGENT_BY_ID.get(agent.id)
   if (!known || !available) return true
@@ -286,22 +285,17 @@ async function pickAgentModel(S, task, session, opts = {}) {
   }
   if (!agent) {
     agent = usableAgents.find((a) => a.kind === 'cli')
-      || usableAgents.find((a) => a.kind === 'builtin')
-      || agents.find((a) => a.kind === 'builtin')
+      || agents.find((a) => a.kind === 'cli')
       || FALLBACK_AGENT
   }
-  // 看板卡片以「看板配置」的执行体为准：卡片可能残留创建时的旧 agent_id='builtin'
-  // （纯聊天模型没有 shell/工具，会把模型的工具调用标记当正文吐出来）。
-  // 配置了可用执行体就用它；未配置时，若当前是 builtin 则升级到工具型 CLI。
+  // 看板卡片以「看板配置」的执行体为准：卡片可能残留创建时的旧 agent_id。
+  // 配置了可用执行体就用它；未配置时沿用上面解析出的工具型 CLI。
   if (task && task.scope === 'board') {
     let boardAgentId = ''
     try { boardAgentId = (JSON.parse(S.getSetting('board.config', '') || '{}') || {}).agent_id || '' } catch {}
     const configured = boardAgentId ? agents.find((a) => a.id === boardAgentId) : null
     if (configured && agentUsable(configured, available)) {
       agent = configured
-    } else if (agent.kind === 'builtin') {
-      const cli = usableAgents.find((a) => a.kind === 'cli')
-      if (cli) agent = cli
     }
   }
   // 绑定在目标环境不可用的执行体时，落定回退结果，避免每次会话都重新猜测
@@ -371,7 +365,7 @@ function opencodeConfigContent(target) {
 
 // 执行体按选中模型运行的参数：模型 id / 环境变量 / 额外启动参数
 function cliProviderArgs(agent, target) {
-  if (!target || !agent || agent.kind === 'builtin') return null
+  if (!target || !agent) return null
   if (agent.id === 'opencode') {
     return {
       model: OC_PROVIDER + '/' + target.modelId,
@@ -477,6 +471,36 @@ function boardDigest(S, task) {
   }
   if (!lines.length) return { text: '', hash: '' }
   return { text: '【画板（用户与你的图形交互）】\n' + lines.join('\n'), hash: raw }
+}
+
+// 功能网络 → 紧凑文本摘要（供提示词注入，实现「基于功能编程」）
+function featureNetSummary(map) {
+  if (!map || !Array.isArray(map.nodes) || !map.nodes.length) return ''
+  const kids = new Map()
+  for (const n of map.nodes) {
+    const p = n.parent || ''
+    if (!kids.has(p)) kids.set(p, [])
+    kids.get(p).push(n)
+  }
+  const lines = []
+  const seen = new Set()
+  const walk = (pid, depth) => {
+    if (depth > 6) return
+    for (const n of (kids.get(pid) || [])) {
+      if (seen.has(n.id)) continue
+      seen.add(n.id)
+      const rw = []
+      if (n.reads && n.reads.length) rw.push('读 ' + n.reads.join('、'))
+      if (n.writes && n.writes.length) rw.push('写 ' + n.writes.join('、'))
+      const pad = depth === 0 ? '- ' : depth === 1 ? '  · ' : '      ‣ '
+      lines.push(`${pad}${n.title}${n.desc ? '：' + n.desc : ''}${rw.length ? ' [' + rw.join('；') + ']' : ''}`)
+      walk(n.id, depth + 1)
+    }
+  }
+  walk('', 0)
+  let text = lines.join('\n')
+  if (text.length > 2500) text = text.slice(0, 2500) + '\n…（功能网络过长，已截断）'
+  return text
 }
 
 // 生成画板摘要并在注入后标记已发送版本（未发送改动由前端角标提示）
@@ -913,8 +937,7 @@ async function processRun({ runId, entry, task, session, agent, model, env: envI
     post2({ type: 'phase', phase: 'changes', summary: ch.summary })
   }
 
-  if (agent.kind === 'builtin') runBuiltin({ runId, task, session, agent, model, changes: ch, env, turnStartP, prompt: userText, attachments: savedFull, depth })
-  else if (agent.kind === 'external') runExternal({ runId, task, session, agent, prompt: userText })
+  if (agent.kind === 'external') runExternal({ runId, task, session, agent, prompt: userText })
   else runCli({ runId, task, session, agent, changes: ch, prompt: userText, env, turnStartP, attachments: savedFull, depth })
 }
 
@@ -1006,36 +1029,6 @@ function buildHistory(S, taskId, sessionId) {
   return out
 }
 
-// 功能网络 → 紧凑文本摘要（供 system prompt 注入，实现「基于功能编程」）
-function featureNetSummary(map) {
-  if (!map || !Array.isArray(map.nodes) || !map.nodes.length) return ''
-  const kids = new Map()
-  for (const n of map.nodes) {
-    const p = n.parent || ''
-    if (!kids.has(p)) kids.set(p, [])
-    kids.get(p).push(n)
-  }
-  const lines = []
-  const seen = new Set()
-  const walk = (pid, depth) => {
-    if (depth > 6) return
-    for (const n of (kids.get(pid) || [])) {
-      if (seen.has(n.id)) continue
-      seen.add(n.id)
-      const rw = []
-      if (n.reads && n.reads.length) rw.push('读 ' + n.reads.join('、'))
-      if (n.writes && n.writes.length) rw.push('写 ' + n.writes.join('、'))
-      const pad = depth === 0 ? '- ' : depth === 1 ? '  · ' : '      ‣ '
-      lines.push(`${pad}${n.title}${n.desc ? '：' + n.desc : ''}${rw.length ? ' [' + rw.join('；') + ']' : ''}`)
-      walk(n.id, depth + 1)
-    }
-  }
-  walk('', 0)
-  let text = lines.join('\n')
-  if (text.length > 2500) text = text.slice(0, 2500) + '\n…（功能网络过长，已截断）'
-  return text
-}
-
 // 笔记库 / llmwiki 注入块：笔记库任务用「策展人」提示词，其余任务注入笔记概要 + @@WIKI 用法
 function notesBlock(task) {
   let summary = ''
@@ -1051,67 +1044,6 @@ function notesBlock(task) {
   if (!summary) return '【知识库笔记·llmwiki】\n' + noteHint
   return '【知识库笔记·llmwiki】用户维护的知识笔记（与这些主题相关时可参考）：\n' + summary +
     '\n需要更具体的笔记细节时，单独输出一行 @@WIKI{"q":"<检索问题>"}@@ 检索笔记原文。\n' + noteHint
-}
-
-// 稳定 system：只放跨轮基本不变的内容（基座/简介/功能网络/记忆/关键信息/摘要/会话提示词）。
-// 易变内容（看板、工作区变更、跨任务清单）不进来，避免把 system 尾部的缓存打穿。
-async function buildSystem(S, task, session) {
-  // 远程分享问答会话：不注入关键信息/会话提示词/记忆，避免密钥与私密内容随远端问答外泄
-  const remote = parseMeta(session && session.meta).remote === true
-  const parts = [`你是 zzwork 工作助手，当前任务「${task.name}」（类型 ${task.type}）。回答简洁实用。`]
-  if (task.brief) parts.push('【任务简介】\n' + task.brief)
-  if (task.type === 'code') {
-    try {
-      const map = await require('./featuremap').readMap(task)
-      const net = featureNetSummary(map)
-      if (net) parts.push('【功能网络】\n' + net + '\n（改动代码时请对齐这些功能及其数据来源/存储；如需调整功能网络，直接说明即可）')
-    } catch {}
-  }
-  if (!remote) {
-    const mem = await readMemory(task)
-    if (mem) parts.push('【任务记忆】\n' + mem)
-    const keyinfo = await readKeyInfo(task)
-    if (keyinfo) parts.push('【关键信息】\n' + keyinfo)
-  }
-  if (session.summary) parts.push('【会话摘要】\n' + session.summary)
-  if (!remote) {
-    const prompt = S.getSetting('session:prompt:' + task.id, '')
-    if (prompt) parts.push('【本次会话提示词】\n' + prompt)
-    try { const nb = notesBlock(task); if (nb) parts.push(nb) } catch {}
-  }
-  return parts.join('\n\n')
-}
-
-// 易变尾部：拼到最后一条用户消息末尾（而非 system），使 system+历史 作为稳定前缀命中缓存
-function buildTurnTail(S, task, changesText, canAsk) {
-  const parts = []
-  const board = boardPart(S, task)
-  if (board) parts.push(board)
-  if (changesText) parts.push(changesText)
-  if (canAsk) parts.push(askGuidance(S, task.id))
-  return parts.join('\n\n')
-}
-
-function appendTailToLast(history, tail) {
-  if (!tail) return
-  const last = [...history].reverse().find((m) => m.role === 'user')
-  if (!last) { history.push({ role: 'user', content: tail }); return }
-  if (Array.isArray(last.content)) last.content = [...last.content, { type: 'text', text: '\n\n---\n' + tail }]
-  else last.content = String(last.content || '') + '\n\n---\n' + tail
-}
-
-// 本轮用户消息 → 多模态内容块（anthropic 用 image 块，其余用 image_url）
-function buildUserContent(text, attachments, type) {
-  const parts = []
-  const t = String(text || '')
-  if (t) parts.push({ type: 'text', text: t })
-  for (const a of attachments) {
-    const d = parseDataUrl(a.dataUrl)
-    if (!d) continue
-    if (type === 'anthropic') parts.push({ type: 'image', source: { type: 'base64', media_type: d.mime, data: d.data } })
-    else parts.push({ type: 'image_url', image_url: { url: a.dataUrl } })
-  }
-  return parts.length ? parts : String(text || '')
 }
 
 // ── 跨任务只读询问（@@ASK 协议）──
@@ -1461,14 +1393,6 @@ async function askTask({ fromTaskId, targetTaskId, targetName, question, depth =
   return { ok: true, task: target.name, q: question, answer }
 }
 
-// 远程分享问答：始终用一个标记为 remote 的隐藏会话作答，强制 builtin（不让远端输入驱动 CLI/代码执行）
-function ensureRemoteAskSession(S, target) {
-  S.ensureSession(target.id)
-  const list = S.listSessions(target.id).filter((s) => s.kind === 'ask' && parseMeta(s.meta).remote === true)
-  if (list.length) return list[0]
-  return S.createSession({ taskId: target.id, kind: 'ask', title: '远程分享问答', agentId: 'builtin', modelId: '', meta: { remote: true } })
-}
-
 // 注入被分享任务的工作区顶层文件树（仅名称），让远端模型有基本上下文
 async function remoteFileTree(task) {
   if (!task || !task.path) return ''
@@ -1485,211 +1409,19 @@ async function askRemote(taskId, question, fromLabel) {
   const target = S.getTask(taskId)
   if (!target) return { ok: false, error: '任务不存在' }
   if ((target.scope || 'long') === 'board') return { ok: false, error: '该任务不支持远程问答' }
-  const ask = ensureRemoteAskSession(S, target)
+  // 只读隔离：外部输入绝不驱动 CLI/工具，只用一次普通模型补全作答（无 shell、无文件写入）
+  const model = pickDefaultModel(S)
+  const key = model ? keyOf(S, model) : ''
+  if (!model || !key) return { ok: false, error: '被分享任务未配置可用模型' }
   const tree = await remoteFileTree(target)
-  const text = `【远程只读询问 · 来自任务「${fromLabel || '外部任务'}」】\n`
-    + '请只依据任务已知信息与下方工作区内容简洁作答；不要修改任何文件、不要执行有副作用的操作，也不要使用 @@ASK 协议。\n\n'
+  const text = `【远程只读询问 · 来自任务「${fromLabel || '外部任务'}】\n`
     + `问题：\n${question}` + (tree ? `\n\n${tree}` : '')
-  const answer = await new Promise((resolve) => {
-    let settled = false
-    let timer = null
-    const done = (v) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); resolve(String(v || '')) }
-    timer = setTimeout(() => done('（远端作答超时）'), 120000)
-    try {
-      send({ taskId: target.id, sessionId: ask.id, text, depth: ASK_MAX_DEPTH, onFinish: (r) => done(r && r.result) })
-        .then((x) => { if (!x || !x.runId) done('') })
-        .catch(() => done(''))
-    } catch { done('') }
-  })
-  return { ok: true, answer }
-}
-
-async function runBuiltin({ runId, task, session, agent, model, changes: ch, env, turnStartP, prompt, attachments, depth = 0 }) {
-  const S = getStore()
-  const stream = makeStream({ taskId: task.id, sessionId: session.id, runId })
-  const post2 = stream.emit
-  if (!model) {
-    post2({ type: 'done', error: '未配置模型：请先在「模型」中添加并选择模型' })
-    finishRun(runId, 'error', '')
-    return
-  }
-  const key = keyOf(S, model)
-  if (!key) {
-    S.addMessage(task.id, 'assistant', '(未设置 API Key，已中断)', {
-      sessionId: session.id, kind: 'error', runId, meta: { status: 'error' }
-    })
-    post2({ type: 'needKey', modelId: model.id })
-    post2({ type: 'done', error: '未设置 API Key' })
-    finishRun(runId, 'error', '')
-    return
-  }
-  const state = { aborted: false }
-  const controller = new AbortController()
-  const entry = runs.get(runId)
-  if (entry) entry.kill = () => { state.aborted = true; controller.abort() }
-  const history = buildHistory(S, task.id, session.id)
-  // 仅本轮用户消息带图（多模态内容块），历史轮次保持纯文本以控 token
-  if (Array.isArray(attachments) && attachments.length) {
-    const last = [...history].reverse().find((m) => m.role === 'user')
-    if (last) last.content = buildUserContent(last.content, attachments, modelLike(S, model).type)
-  }
-  const sys = await buildSystem(S, task, session)
-  // 看板卡片任务不询问：没人坐等回答，问题只会卡住。看板任务把待确认的问题作为结论输出，卡片转待审核
-  const canAsk = depth < ASK_MAX_DEPTH && (task.scope || 'long') !== 'board'
-  const isVault = notes.isNotesVaultTask(task)
-  // llmwiki 检索只读、对看板安全，所有任务（含看板）都可查询；笔记库自身任意层级可查
-  const canWiki = isVault || depth < ASK_MAX_DEPTH
-  // 只有笔记智能体（笔记库）能决定并落盘笔记；其他任务只能「建议」（见 canSuggest）
-  const canNote = isVault
-  const canSuggest = !isVault && depth < ASK_MAX_DEPTH
-  // 易变的看板/工作区变更/跨任务清单拼到最后一条用户消息，system 保持稳定以命中前缀缓存
-  appendTailToLast(history, [
-    buildTurnTail(S, task, ch && ch.text ? ch.text : '', canAsk),
-    taskRefContext(S, task.id, prompt, canAsk)
-  ].filter(Boolean).join('\n\n'))
-  let acc = ''
-  let think = ''
-  const usage = { input: 0, output: 0, cached: 0 }   // 本轮真实用量（跨 @@ASK 多轮累加）
-  const turnLog = createTurnLog()
-  {
-    // 任务切换回来时 init 用这份快照重建进行中的气泡（步骤只在本轮内存里）
-    const runEntry = runs.get(runId)
-    if (runEntry) runEntry.snapshot = () => ({ parts: turnLog.parts, content: acc, thinking: think })
-  }
+  const sys = '你是 zzwork 工作助手，正在以只读方式回答外部提问。只依据任务已知信息与下方工作区内容简洁作答；不要修改任何文件、不要执行任何操作，只输出纯文字回答。'
+  let answer = ''
   try {
-    const meta = {
-      agentId: agent.id, agentName: agent.name, modelId: model.id, modelName: model.name, runId
-    }
-    for (let round = 0; ; round++) {
-      const filter = makeAskFilter()
-      let roundText = ''
-      const u = await chatStream(modelLike(S, model), key, history, sys, (d) => {
-        if (state.aborted) return
-        roundText += d
-        const safe = filter.push(d)
-        if (safe) { acc += safe; turnLog.text(safe); stream.delta(safe) }
-      }, controller.signal, (t) => {
-        if (state.aborted) return
-        think += t
-        turnLog.think(t)
-        stream.thinking(t)
-      })
-      if (u) { usage.input += u.input || 0; usage.output += u.output || 0; usage.cached += u.cached || 0 }
-      const left = filter.flush()
-      if (left) { acc += left; turnLog.text(left); stream.delta(left) }
-      const asks = (canAsk && !state.aborted) ? parseAskMarkers(roundText) : []
-      const wikis = (canWiki && !state.aborted) ? parseWikiMarkers(roundText) : []
-      const noteOps = (canNote && !state.aborted) ? parseNoteMarkers(roundText) : []
-      const suggests = (canSuggest && !state.aborted) ? parseNoteSuggestMarkers(roundText) : []
-      if ((!asks.length && !wikis.length && !noteOps.length && !suggests.length) || round >= ASK_MAX_ROUNDS) break
-      const answers = []
-      for (const a of asks) {
-        if (state.aborted) break
-        const stepId = 'ask-' + round + '-' + Math.random().toString(36).slice(2, 6)
-        const stepName = '询问任务：' + (a.task || '?')
-        turnLog.step({ id: stepId, name: stepName, detail: a.q, status: 'running' })
-        post2({ type: 'step', step: { id: stepId, name: stepName, detail: a.q, status: 'running' } })
-        const r = await askTask({ fromTaskId: task.id, targetName: a.task, question: a.q, depth: depth + 1 })
-        const status = r.ok === false ? 'error' : 'done'
-        turnLog.step({ id: stepId, name: stepName, detail: a.q, status })
-        post2({ type: 'step', step: { id: stepId, name: stepName, detail: a.q, status } })
-        // 无法解析到真实任务（含协议示例占位符）时不追加、不续轮，避免误触发的空转
-        if (!r.unresolved) answers.push({ q: a.q, ok: r.ok, answer: r.answer, error: r.error })
-      }
-      const wikiResults = []
-      for (const w of wikis) {
-        if (state.aborted) break
-        const stepId = 'wiki-' + round + '-' + Math.random().toString(36).slice(2, 6)
-        const stepName = '检索笔记：' + (w.q || '')
-        turnLog.step({ id: stepId, name: stepName, status: 'running' })
-        post2({ type: 'step', step: { id: stepId, name: stepName, status: 'running' } })
-        let res = { q: w.q, results: [] }
-        try { res = await notes.wikiQuery(w.q) } catch {}
-        const hits = (res.results || []).map((n) => n.name).join('、')
-        const status = (res.results && res.results.length) ? 'done' : 'error'
-        turnLog.step({ id: stepId, name: stepName, detail: hits, status })
-        post2({ type: 'step', step: { id: stepId, name: stepName, detail: hits, status } })
-        wikiResults.push(res)
-      }
-      const noteResults = []
-      for (const n of noteOps) {
-        if (state.aborted) break
-        const stepId = 'note-' + round + '-' + Math.random().toString(36).slice(2, 6)
-        const stepName = '记录笔记：' + (n.title || '?')
-        turnLog.step({ id: stepId, name: stepName, status: 'running' })
-        post2({ type: 'step', step: { id: stepId, name: stepName, status: 'running' } })
-        let r = { ok: false }
-        try { r = notes.applyNoteOp({ ...n, fromName: task.name, fromTaskId: task.id }) } catch (e) { r = { ok: false, error: e.message } }
-        const status = r.ok === false ? 'error' : 'done'
-        const detail = r.ok === false ? (r.error || '') : (NOTE_OP_LABEL[r.action] || '') + '《' + r.name + '》'
-        turnLog.step({ id: stepId, name: stepName, detail, status })
-        post2({ type: 'step', step: { id: stepId, name: stepName, detail, status } })
-        noteResults.push(r)
-      }
-      const suggestResults = []
-      for (const g of suggests) {
-        if (state.aborted) break
-        const stepId = 'nsug-' + round + '-' + Math.random().toString(36).slice(2, 6)
-        const stepName = '建议笔记：' + (g.title || '?')
-        turnLog.step({ id: stepId, name: stepName, status: 'running' })
-        post2({ type: 'step', step: { id: stepId, name: stepName, status: 'running' } })
-        let r = { ok: false }
-        try { r = await suggestNote({ fromTaskId: task.id, title: g.title, content: g.content, depth: depth + 1 }) } catch (e) { r = { ok: false, title: g.title, error: e.message } }
-        const status = r.ok === false ? 'error' : 'done'
-        const detail = r.ok === false ? (r.error || '') : '笔记智能体已处理'
-        turnLog.step({ id: stepId, name: stepName, detail, status })
-        post2({ type: 'step', step: { id: stepId, name: stepName, detail, status } })
-        suggestResults.push(r)
-      }
-      if (state.aborted) break
-      const askText = answers.length ? formatAskAnswers(answers) : ''
-      const wikiText = formatWikiResults(wikiResults)
-      const noteText = formatNoteResults(noteResults)
-      const suggestText = formatNoteSuggestResults(suggestResults)
-      if (!askText && !wikiText && !noteText && !suggestText) break
-      history.push({ role: 'assistant', content: stripProtoMarkers(roundText) })
-      history.push({ role: 'user', content: [askText, wikiText, noteText, suggestText].filter(Boolean).join('\n\n') })
-    }
-    const fin = turnLog.finish()
-    const inputTok = usage.input || estimateInputTokens(sys, history)
-    const outputTok = usage.output || approxTokens(acc)
-    const fullMeta = {
-      ...meta, thinking: think, parts: fin.parts, durationMs: fin.durationMs,
-      inputTokens: inputTok, outputTokens: outputTok, cachedTokens: usage.cached
-    }
-    const cacheMeta = sessionFiles.slimMeta(fullMeta)
-    const mid = S.addMessage(task.id, 'assistant', acc, {
-      sessionId: session.id, kind: 'text', runId, meta: cacheMeta, fileMeta: fullMeta
-    })
-    appendChatFile(task, 'assistant', acc, { ...meta, sessionTitle: session.title })
-    await changes.saveBaseline(S, session.id, task, env, ch && ch.ck && ch.ck.kind)
-    post2({
-      type: 'done', content: acc, messageId: mid, tokens: inputTok + outputTok,
-      inputTokens: inputTok, outputTokens: outputTok, cachedTokens: usage.cached,
-      durationMs: fin.durationMs, parts: cacheMeta.parts
-    })
-    finishRun(runId, 'done', acc, { input: inputTok, output: outputTok, cached: usage.cached })
-    scheduleAfterTurn(task.id, session.id)
-    scheduleTurnDiff({ task, session, runId, env, turnStartP })
-  } catch (e) {
-    if (state.aborted) {
-      const content = acc + '\n(已停止)'
-      const fin = turnLog.finish()
-      const fullMeta = { status: 'stopped', thinking: think, parts: fin.parts, durationMs: fin.durationMs }
-      const cacheMeta = sessionFiles.slimMeta(fullMeta)
-      S.addMessage(task.id, 'assistant', content, {
-        sessionId: session.id, kind: 'text', runId, meta: cacheMeta, fileMeta: fullMeta
-      })
-      post2({ type: 'done', content, durationMs: fin.durationMs, parts: cacheMeta.parts })
-      await changes.saveBaseline(S, session.id, task, env, ch && ch.ck && ch.ck.kind)
-      finishRun(runId, 'stopped', content)
-      scheduleTurnDiff({ task, session, runId, env, turnStartP })
-    } else {
-      post2({ type: 'done', error: e.message })
-      try { S.updateRun(runId, { error: e.message, finished_at: new Date().toISOString() }) } catch {}
-      finishRun(runId, 'error', '')
-    }
-  }
+    await chatStream(modelLike(S, model), key, [{ role: 'user', content: text }], sys, (d) => { answer += d })
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+  return { ok: true, answer: answer.trim() || '（远端无内容）' }
 }
 
 // 判断一条 CLI 输出是否为「会话上下文超出模型网关上限」的错误（如内部 MaaS 网关拒绝超大请求体）。
@@ -1822,6 +1554,14 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   const volatileParts = []
   const board = boardPart(S, task)
   if (board) volatileParts.push(board)
+  // 代码任务：把功能网络摘要随本轮携带，让执行体「基于功能」对齐数据来源/存储
+  if (task.type === 'code') {
+    try {
+      const map = await require('./featuremap').readMap(task)
+      const net = featureNetSummary(map)
+      if (net) volatileParts.push('【功能网络】\n' + net + '\n（改动代码时请对齐这些功能及其数据来源/存储；如需调整功能网络，直接说明即可）')
+    } catch {}
+  }
   if (canAsk) volatileParts.push(askGuidance(S, task.id))
   const refCtx = taskRefContext(S, task.id, prompt, canAsk)
   if (refCtx) volatileParts.push(refCtx)
@@ -1829,7 +1569,8 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
 
   let finalPrompt = prompt
   if (ch && ch.count > 0) {
-    finalPrompt = `[工作区变更摘要]\n${ch.summary}\n\n${prompt}`
+    // 注入带文件名的变更全文（ch.text），让执行体知道具体改了哪些文件（否则只有数量摘要）
+    finalPrompt = `[工作区变更摘要]\n${ch.text || ch.summary}\n\n${prompt}`
   }
   // 会话上下文续接：CLI 自带会话（sid）时靠它续接；没有 sid（如刚切换执行体）时
   // 把本会话最近对话附在消息末尾，避免切换后上下文丢失

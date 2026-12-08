@@ -9,7 +9,7 @@ const FIXED = [
   { pane: 'ai', icon: 'message-square', label: 'AI 对话' }
 ]
 
-const PANES = ['info', 'inbox', 'session', 'ai', 'file', 'item', 'settings', 'board', 'card', 'note']
+const PANES = ['info', 'inbox', 'proactive', 'session', 'ai', 'file', 'item', 'settings', 'board', 'card', 'note']
 
 export function showPane(name) {
   state.pane = name
@@ -38,6 +38,13 @@ export function renderTabs() {
   // 需求便签是独占 tab：激活时编辑区只显示它本身，关闭后恢复常规 tab 条
   if (state.mode === 'task' && state.inboxOpen && state.pane === 'inbox') {
     bar.innerHTML = inboxTabHtml()
+    refreshIcons()
+    bindTabClicks(bar)
+    return
+  }
+  // 主动任务同为独占 tab（信息源 + 待处理），不可 × 掉，靠活动栏/选择任务切走
+  if (state.mode === 'task' && state.proactiveOpen && state.pane === 'proactive') {
+    bar.innerHTML = proactiveTabHtml()
     refreshIcons()
     bindTabClicks(bar)
     return
@@ -109,6 +116,11 @@ function inboxTabHtml() {
   // 需求便签为常驻 tab，不提供关闭按钮（不能 × 掉）；切走用左侧活动栏或选择任务
   const on = state.pane === 'inbox' ? ' on' : ''
   return `<div class="tab${on}" data-pane="inbox">${ic('sticky-note', 12)}<span>需求便签</span></div>`
+}
+
+function proactiveTabHtml() {
+  const on = state.pane === 'proactive' ? ' on' : ''
+  return `<div class="tab${on}" data-pane="proactive">${ic('sparkles', 12)}<span>主动任务</span></div>`
 }
 
 function bindTabClicks(bar) {

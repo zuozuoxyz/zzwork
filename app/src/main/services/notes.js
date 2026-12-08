@@ -50,7 +50,7 @@ function ensureVault() {
   if (!vault) {
     vault = S.createTask({
       name: '笔记库', type: 'note', scope: 'note', status: 'active',
-      path: dir, agentId: 'builtin', meta: { notesVault: true }
+      path: dir, meta: { notesVault: true }
     })
   } else if (vault.path !== dir) {
     try { vault = S.updateTask(vault.id, { path: dir }) } catch {}
@@ -669,7 +669,7 @@ function noteOpsSession(S, vaultTaskId) {
   S.ensureSession(vaultTaskId)
   const list = S.listSessions(vaultTaskId).filter((s) => s.kind === 'ask' && parseMeta(s.meta).notesOps === true)
   if (list.length) return list[0]
-  return S.createSession({ taskId: vaultTaskId, kind: 'ask', title: '笔记操作', agentId: 'builtin', modelId: '', meta: { notesOps: true } })
+  return S.createSession({ taskId: vaultTaskId, kind: 'ask', title: '笔记操作', modelId: '', meta: { notesOps: true } })
 }
 
 // ---------- 隐藏会话对笔记的改动（待用户确认/撤销） ----------

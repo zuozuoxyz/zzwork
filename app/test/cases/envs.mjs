@@ -69,11 +69,13 @@ export default [
       await app.click('#detectBtn')
       await app.waitFor(`document.querySelector('#itemBody .hd').textContent.includes('已检测')`, 40000, '执行体探测完成')
       assert.ok(await app.count('#agentList .lrow') >= 1)
-      const builtin = await app.call(() => {
-        const row = [...document.querySelectorAll('#agentList .lrow')].find((r) => r.textContent.includes('内置'))
+      const claude = await app.call(() => {
+        const row = [...document.querySelectorAll('#agentList .lrow')].find((r) => r.textContent.includes('Claude Code'))
         return row ? row.textContent : ''
       })
-      assert.ok(builtin.includes('已安装'), '内置执行体应可用')
+      assert.ok(claude.includes('已安装'), 'Claude Code 执行体应可用')
+      const hasBuiltin = await app.call(() => [...document.querySelectorAll('#agentList .lrow')].some((r) => r.textContent.includes('内置')))
+      assert.equal(hasBuiltin, false, '内置执行体已移除，不应再出现')
       const codex = await app.call(() => {
         const row = [...document.querySelectorAll('#agentList .lrow')].find((r) => r.textContent.includes('OpenAI Codex'))
         return row ? row.textContent : ''

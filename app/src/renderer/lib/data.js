@@ -3,9 +3,9 @@ import { store, env as envApi, invoke } from './api.js'
 import { state, parseJSON } from './state.js'
 
 export async function loadBase() {
-  const [groups, tasks, trashed, envs, skills, mcp, models, providers, agents, workdir] = await Promise.all([
+  const [groups, tasks, trashed, envs, skills, mcp, models, providers, agents, vendors, workdir] = await Promise.all([
     store('groups.list'), store('tasks.list'), store('tasks.trashed'), store('envs.list'), store('skills.list'),
-    store('mcp.list'), store('models.list'), store('providers.list'), store('agents.list'), store('workdir.get')
+    store('mcp.list'), store('models.list'), store('providers.list'), store('agents.list'), invoke('auth', 'list'), store('workdir.get')
   ])
   state.groups = groups || []
   state.tasks = (tasks || []).map((t) => ({ ...t, meta: typeof t.meta === 'string' ? parseJSON(t.meta, {}) : (t.meta || {}) }))
@@ -16,6 +16,7 @@ export async function loadBase() {
   state.models = models || []
   state.providers = providers || []
   state.agents = agents || []
+  state.vendors = vendors || []
   state.workdir = workdir || ''
 }
 
@@ -53,6 +54,10 @@ export async function reloadModels() {
 
 export async function reloadProviders() {
   state.providers = await store('providers.list') || []
+}
+
+export async function reloadVendors() {
+  state.vendors = await invoke('auth', 'list') || []
 }
 
 export async function scanAll() {

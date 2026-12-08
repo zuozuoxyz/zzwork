@@ -32,6 +32,7 @@ export async function renderSettings() {
   state.workdir = workdir
   const autoAi = (await store('settings.get', { key: 'ui:autoOpenAi', dflt: '1' })) !== '0'
   const defType = await store('settings.get', { key: 'newTask:type', dflt: 'work' })
+  const netProxy = (await store('settings.get', { key: 'net:proxy', dflt: '' })) || ''
   const outsiders = state.tasks.filter((t) => isLocalPath(t.path) && workdir && !underDir(t.path, workdir))
   let appVer = ''
   try { appVer = (await invoke('update', 'version')) || '' } catch {}
@@ -52,8 +53,14 @@ export async function renderSettings() {
     <div class="box"><div class="frow" style="justify-content:space-between">
         <div><div class="l">选中任务时自动打开 AI 对话</div><div class="h">关闭后需手动切到 AI tab</div></div>
         <span class="tg ${autoAi ? 'on' : ''}" id="toggleAutoAi"></span></div></div>
+    <div class="box"><div class="l">网络代理</div><div class="h">内网或下载受限时使用；直连失败会尝试经此代理重试。留空表示不使用。</div>
+      <div class="frow"><input class="ftxt" id="netProxy" value="${esc(netProxy)}" placeholder="http://proxy.nioint.com:8080" style="max-width:420px">
+        <button class="btn" id="saveProxy">保存</button></div></div>
     <div class="box"><div class="l">数据存储</div><div class="h">${esc(info.kind === 'sqlite' ? 'SQLite（WAL）' : 'JSON 回退')} · ${esc(info.path || '')}</div>
-      <div class="frow"><button class="btn" id="openDataDir">打开数据目录</button></div></div>
+      <div class="frow"><button class="btn" id="openDataDir">打开数据目录</button>
+        <button class="btn" id="exportData">导出归档…</button>
+        <button class="btn" id="importData">导入归档…</button></div>
+      <div class="h">导出为 zip：数据库 + 任务目录 + 笔记（跳过 node_modules 等可再生目录）。导入到新机器会先备份当前数据并自动重启；登录凭证需重新登录。</div></div>
     <div class="box"><div class="l">关于</div><div class="h">zzwork ${esc(appVer || '0.4')} · Electron ${esc((window.zzwork && window.zzwork.version) || '43')} · 独立壳（不再依赖 VS Code 内核）</div></div>`
   refreshIcons()
 
@@ -99,11 +106,49 @@ export async function renderSettings() {
     await store('settings.set', { key: 'ui:autoOpenAi', value: autoAi ? '0' : '1' })
     renderSettings()
   })
+  const saveProxy = $('#saveProxy')
+  if (saveProxy) saveProxy.addEventListener('click', async () => {
+    const val = ($('#netProxy').value || '').trim()
+    await store('settings.set', { key: 'net:proxy', value: val })
+    toast(val ? '已保存网络代理' : '已关闭网络代理')
+  })
   $('#openDataDir').addEventListener('click', async () => {
     try {
       const p = await store('db.info')
       const dir = String(p.path || '').replace(/[\\/][^\\/]+$/, '')
       if (dir) await fsapi('openPath', { path: dir })
     } catch (e) { toast(e.message, 'err') }
+  })
+
+  $('#exportData').addEventListener('click', async () => {
+    const btn = $('#exportData')
+    btn.disabled = true
+    try {
+      const r = await invoke('backup', 'export')
+      if (r && !r.canceled) {
+        toast(`已导出 ${r.tasks} 个任务目录` + (r.notes ? '、笔记' : '') + ' → ' + r.file)
+      }
+    } catch (e) {
+      toast('导出失败：' + (e.message || e), 'err', 7000)
+    } finally { btn.disabled = false }
+  })
+
+  $('#importData').addEventListener('click', async () => {
+    const ok = await dialog('confirm', {
+      message: '导入归档会覆盖当前数据库与笔记，并自动重启应用',
+      detail: '当前数据会先备份到数据目录（*.before-import-*）。登录凭证不随归档迁移，需在新机器重新登录。确认继续？'
+    })
+    if (!ok) return
+    const btn = $('#importData')
+    btn.disabled = true
+    try {
+      toast('正在导入，完成后将自动重启…', 'info', 6000)
+      const r = await invoke('backup', 'import')
+      if (!r || r.canceled) { btn.disabled = false; return }
+      if (r.ok) toast(`已导入 ${r.tasks} 个任务目录，正在重启…`)
+    } catch (e) {
+      toast('导入失败：' + (e.message || e), 'err', 8000)
+      btn.disabled = false
+    }
   })
 }

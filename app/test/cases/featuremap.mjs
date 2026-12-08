@@ -104,7 +104,7 @@ async function codeTask(app, name) {
   await ensureServer(app)
   await ensureTask(app, name)
   const cur = (await app.store('tasks.list')).find((x) => x.name === name)
-  await app.store('tasks.update', { id: cur.id, patch: { type: 'code', agent_id: 'builtin', model_id: '' } })
+  await app.store('tasks.update', { id: cur.id, patch: { type: 'code', agent_id: 'claude-code', model_id: '' } })
   const t = (await app.store('tasks.list')).find((x) => x.id === cur.id)
   return { t, mapPath: path.join(t.path, '.zzwork', 'feature-map.json') }
 }
@@ -254,20 +254,15 @@ export default [
       }
       await app.store('settings.set', { key: 'session:canvas:' + t.id, value: JSON.stringify(canvas) })
 
-      const before = server.requests.length
       const sent = await app.invoke('chat', 'send', { taskId: t.id, text: '看看画板', sessionId: sid })
       await waitRun(app, sent.runId)
 
-      // 画板摘要作为「易变尾部」拼到最后一条用户消息（而非 system，保 system 稳定命中缓存）
-      const textOf = (m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || ''))
-      const req = server.requests.slice(before).find((r) => {
-        const msgs = (r && r.messages) || []
-        return msgs.some((m) => textOf(m).includes('【画板'))
-      })
-      assert.ok(req, '请求应携带画板摘要')
-      const lastUser = [...req.messages].reverse().find((m) => m.role === 'user')
-      const tail = textOf(lastUser)
-      assert.ok(tail.includes('登录页') && tail.includes('需要重试机制'), tail)
+      // 画板摘要作为「易变尾部」拼到本轮提示词，CLI 回声应携带（不依赖具体引擎）
+      const msgs = await app.store('messages.list', { taskId: t.id })
+      const ai = [...msgs].reverse().find((m) => m.role === 'assistant' && (m.kind || 'text') === 'text' && String(m.content || '').includes('【画板'))
+      assert.ok(ai, '本轮回答应携带画板摘要')
+      const body = String(ai.content || '')
+      assert.ok(body.includes('登录页') && body.includes('需要重试机制'), body)
     }
   },
   {
@@ -362,7 +357,7 @@ export default [
     }
   },
   {
-    name: '增量补丁更新功能网络（可见卡片 + 系统注入）',
+    name: '增量补丁更新功能网络（可见卡片 + 提示词注入）',
     async run(app) {
       const { t } = await codeTask(app, '补丁任务')
       fs.mkdirSync(path.join(t.path, 'src'), { recursive: true })
@@ -390,16 +385,15 @@ export default [
       const msgs = await app.store('messages.list', { taskId: t.id })
       assert.ok(msgs.some((m) => m.kind === 'aux' && String(m.meta || '').includes('功能网络')), '应有功能网络更新卡片')
 
-      // 功能网络摘要应注入对话 system prompt（基于功能编程）
+      // 功能网络摘要应随对话注入到提示词（基于功能编程）：CLI 回声应携带节点
       const info = await app.invoke('chat', 'init', { taskId: t.id, sessionId: '' })
-      const before = server.requests.length
       const sent = await app.invoke('chat', 'send', { taskId: t.id, text: '看看功能网络', sessionId: info.session.id })
       await waitRun(app, sent.runId)
-      const chatReq = server.requests.slice(before).find((x) =>
-        String((x.messages && x.messages[0] && x.messages[0].content) || '').includes('zzwork 工作助手')
-      )
-      assert.ok(chatReq, '应有对话请求')
-      assert.ok(String(chatReq.messages[0].content).includes('【功能网络】'), 'system prompt 应注入功能网络')
+      const chatMsgs = await app.store('messages.list', { taskId: t.id })
+      const ai = [...chatMsgs].reverse().find((m) => m.role === 'assistant' && (m.kind || 'text') === 'text' && String(m.content || '').includes('【功能网络】'))
+      assert.ok(ai, '对话提示词应注入功能网络')
+      const body = String(ai.content || '')
+      assert.ok(body.includes('登录') && body.includes('导出订单'), '功能网络摘要应包含节点：' + body.slice(0, 200))
     }
   },
   {

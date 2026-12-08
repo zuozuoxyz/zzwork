@@ -202,7 +202,7 @@ async function apply(payload) {
         // 看板任务：落到看板卡片（未开始），不立即执行
         const title = String(it.name || it.text || '').trim().slice(0, 40) || '未命名卡片'
         const target = String(it.path || '').trim() || uniquePath(path.join(workRoot(), '.zzwork', 'board', safeName(title)), S)
-        const card = S.createTask({ name: title, type: 'work', scope: 'board', status: 'todo', path: target, agentId: 'builtin', meta: { content: String(it.text || '') } })
+        const card = S.createTask({ name: title, type: 'work', scope: 'board', status: 'todo', path: target, meta: { content: String(it.text || '') } })
         try { fs.mkdirSync(card.path, { recursive: true }) } catch {}
         results.push({ ok: true, action: 'new', kind: 'board', text: it.text, taskId: card.id, taskName: card.name, sessionId: '', runId: '' })
       } else {
@@ -210,7 +210,7 @@ async function apply(payload) {
         // 该任务的「会话管理」提示词，用户查看/编辑后再自行发送
         const name = String(it.name || it.text || '').trim().slice(0, 40) || '新任务'
         const target = String(it.path || '').trim() || uniquePath(path.join(workRoot(), safeName(name)), S)
-        const task = S.createTask({ name, type: 'work', groupId: it.groupId || null, path: target, agentId: 'builtin' })
+        const task = S.createTask({ name, type: 'work', groupId: it.groupId || null, path: target })
         fs.mkdirSync(task.path, { recursive: true })
         writeInfo(task, 'work')
         affected.add(task.id)

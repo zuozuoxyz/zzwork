@@ -9,6 +9,7 @@ export const state = {
   fileTabs: [],        // [{ path, name, dirty }]
   activeFile: null,
   inboxOpen: false,    // 需求便签 tab 是否打开（唯一）
+  proactiveOpen: false, // 主动任务 tab 是否打开（唯一）
   cardTabs: [],        // 看板卡片的对话标签 [{ id, name }]
   cardActive: null,    // 当前激活的卡片标签 id（决定 #cardChat 挂载哪张卡）
   boardCards: [],      // 看板卡片（short 任务，scope==='board'）
@@ -26,6 +27,7 @@ export const state = {
   models: [],
   providers: [],
   agents: [],
+  vendors: [],         // SSO 登录厂商状态 [{ vendor, name, loggedIn, user, apiBase, ... }]
   workdir: '',
   detected: {},        // envId -> { list, at }
   envConn: {},         // envId -> { ok, message, at } 真实连接测试结果
@@ -68,6 +70,22 @@ export function isNotesVault(t) {
   return m.notesVault === true
 }
 
+// 新手指引的隐藏运行任务（供大模型执行 Skill 安装命令），不出现在项目/便签列表
+export function isOnboardingTask(t) {
+  if (!t) return false
+  if (t.scope === 'onboard' || t.type === 'onboard') return true
+  const m = typeof t.meta === 'string' ? parseJSON(t.meta, {}) : (t.meta || {})
+  return m.onboarding === true
+}
+
+// 主动任务 = 内部隐藏任务（信息源侦察器 / 待处理项），不出现在项目/便签列表
+export function isProactiveTask(t) {
+  if (!t) return false
+  if (t.scope === 'proactive' || t.type === 'proactive') return true
+  const m = typeof t.meta === 'string' ? parseJSON(t.meta, {}) : (t.meta || {})
+  return !!m.proactiveRole
+}
+
 export function parseJSON(s, dflt) {
   try { return JSON.parse(s) } catch { return dflt }
 }
@@ -94,7 +112,7 @@ export function modelById(id) {
 //   其他 CLI（codex/opencode/zcode…）→ 只列 OpenAI 兼容提供方
 //   内置 / 外部执行体不限类型
 export function agentModelType(agentId) {
-  if (!agentId || agentId === 'builtin' || agentId === 'external') return ''
+  if (!agentId || agentId === 'external') return ''
   if (agentId === 'claude-code') return 'anthropic'
   return 'openai_compatible'
 }

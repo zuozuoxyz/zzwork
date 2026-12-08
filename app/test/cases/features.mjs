@@ -27,8 +27,8 @@ async function ensureServer(app) {
       if (sys.includes('多代理编排器')) {
         return JSON.stringify({
           subtasks: [
-            { title: '子任务一', agent: 'builtin', prompt: '执行子任务一' },
-            { title: '子任务二', agent: 'builtin', prompt: '执行子任务二' }
+            { title: '子任务一', agent: 'claude-code', prompt: '执行子任务一' },
+            { title: '子任务二', agent: 'claude-code', prompt: '执行子任务二' }
           ]
         })
       }
@@ -47,7 +47,7 @@ async function bindTask(app, name, patch) {
   await ensureServer(app)
   await ensureTask(app, name)
   const t = (await app.store('tasks.list')).find((x) => x.name === name)
-  await app.store('tasks.update', { id: t.id, patch: { agent_id: 'builtin', model_id: '', ...patch } })
+  await app.store('tasks.update', { id: t.id, patch: { agent_id: 'claude-code', model_id: '', ...patch } })
   return (await app.store('tasks.list')).find((x) => x.id === t.id)
 }
 
@@ -125,7 +125,6 @@ export default [
 
       fs.writeFileSync(path.join(t.path, 'note.txt'), '这是用户手动创建的变更文件\n', 'utf8')
 
-      const before = server.requests.length
       const second = await sendChat(app, t.id, '看看工作区有什么变化', sid)
       await waitRun(app, second.runId)
 
@@ -135,11 +134,9 @@ export default [
       assert.ok(ctxMsg.content.includes('非 Git 工作区'), ctxMsg.content)
       assert.ok(String(ctxMsg.meta).includes('note.txt'), '变更详情应包含 note.txt')
 
-      const req = server.requests.slice(before).find((r) => {
-        const all = ((r.messages) || []).map((m) => String(m.content || '')).join('\n')
-        return all.includes('note.txt')
-      })
-      assert.ok(req, '下一次请求应带入 note.txt 变更（拼在用户消息尾部）')
+      // 下一次请求把变更摘要拼进本轮提示词（CLI 回声应携带）
+      const ai = [...msgs].reverse().find((m) => m.role === 'assistant' && (m.kind || 'text') === 'text' && String(m.content || '').includes('CLAUDE-FAKE'))
+      assert.ok(ai && String(ai.content).includes('note.txt'), '下一次请求应带入 note.txt 变更')
 
       await selectTask(app, '变更任务')
       await openAiTab(app)
@@ -196,14 +193,13 @@ export default [
       // 任务记忆仍从 .zzwork/memory.md 注入（仅隐藏 UI）
       const memPath = path.join(t.path, '.zzwork', 'memory.md')
       fs.writeFileSync(memPath, '约定：使用中文回答；接口返回 JSON。', 'utf8')
-      const before = server.requests.length
       const sent2 = await sendChat(app, t.id, '读取关键信息', sid)
       await waitRun(app, sent2.runId)
-      const req = server.requests.slice(before).find((r) => {
-        const sys = String((r.messages && r.messages[0] && r.messages[0].content) || '')
-        return sys.includes('sk-test-keyinfo') && sys.includes('接口返回 JSON')
-      })
-      assert.ok(req, '关键信息与任务记忆都应随请求注入系统提示')
+      // 关键信息与任务记忆并入系统附加内容；续接回合会并入用户消息，CLI 回声应携带
+      const msgs2 = await app.store('messages.list', { taskId: t.id, sessionId: sid })
+      const ai2 = [...msgs2].reverse().find((m) => m.role === 'assistant' && (m.kind || 'text') === 'text' && String(m.content || '').includes('CLAUDE-FAKE'))
+      const body2 = String(ai2 && ai2.content || '')
+      assert.ok(body2.includes('sk-test-keyinfo') && body2.includes('接口返回 JSON'), '关键信息与任务记忆都应随请求注入：' + body2.slice(0, 200))
     }
   },
   {
@@ -542,7 +538,7 @@ export default [
       const info = await initChat(app, t.id)
       const sid = info.session.id
       const r = await app.invoke('chat', 'spawn', {
-        taskId: t.id, parentSessionId: sid, agentId: 'builtin', title: '调研子任务', prompt: '执行调研', execute: true
+        taskId: t.id, parentSessionId: sid, agentId: 'claude-code', title: '调研子任务', prompt: '执行调研', execute: true
       })
       assert.ok(r.sessionId && r.runId, '派回应返回子会话与运行号')
       await waitRun(app, r.runId)
@@ -558,7 +554,7 @@ export default [
       assert.equal(child.kind, 'subagent')
       assert.equal(child.parent_session_id, sid)
       const childMsgs = await app.store('messages.list', { taskId: t.id, sessionId: r.sessionId })
-      assert.ok(childMsgs.some((m) => m.role === 'assistant' && m.content.includes('执行结果')))
+      assert.ok(childMsgs.some((m) => m.role === 'assistant' && m.content.includes('CLAUDE-FAKE')))
 
       await selectTask(app, '子代理任务')
       await openAiTab(app)
@@ -598,17 +594,20 @@ export default [
       const t = await bindTask(app, '停止子代理任务', {})
       const info = await initChat(app, t.id)
       const r = await app.invoke('chat', 'spawn', {
-        taskId: t.id, parentSessionId: info.session.id, agentId: 'builtin', title: '慢速子任务', prompt: '慢速子任务 执行', execute: true
+        taskId: t.id, parentSessionId: info.session.id, agentId: 'claude-code', title: '慢速子任务', prompt: '[[SLOW]]慢速子任务 执行', execute: true
       })
       await sleep(500)
       await app.invoke('chat', 'stop', { runId: r.runId })
       const run = await waitRun(app, r.runId)
       assert.equal(run.status, 'stopped')
-      // stop() 先同步置状态 stopped，中断消息在进程被杀后的异步分支里落盘，故轮询等待而非立即读取
+      // stop() 先同步置状态 stopped，中断消息在进程被杀后的异步分支里落盘，故轮询等待而非立即读取。
+      // 停止可能落在两个窗口：执行体已挂载（回合中途）→「被用户中止」；仍在变更检测/快照阶段（早中止）→「(已停止)」。
+      // 二者都是合法的「已记录停止」，此处只验证停止被落盘、不卡时序。
       await app.waitFor(`(async () => {
         const ms = await window.zzwork.invoke('store', 'messages.list', { taskId: ${JSON.stringify(t.id)}, sessionId: ${JSON.stringify(r.sessionId)} })
         const last = ms[ms.length - 1]
-        return !!(last && String(last.content).includes('(已停止)'))
+        const c = last ? String(last.content) : ''
+        return !!(last && (c.includes('被用户中止') || c.includes('(已停止)')))
       })()`, 8000, '停止后应落盘中断消息')
     }
   },

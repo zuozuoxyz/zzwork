@@ -72,6 +72,13 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
   flex-direction: column; flex: 0 0 auto; overflow: hidden; min-height: 0 }
 #zzv .panel { display: none; flex-direction: column; height: 100%; min-height: 0 }
 #zzv .panel.on { display: flex }
+/* 设置子页（环境/Skills/MCP/模型）：设置导航常驻在上，分类列表叠在其下 */
+#zzv .side.cfg-stack > #panel-settings { order: -1; flex: 0 0 auto; height: auto; border-bottom: 1px solid var(--bd) }
+#zzv .side.cfg-stack > #panel-settings > .pbody { flex: 0 0 auto; overflow: visible }
+#zzv .side.cfg-stack > #panel-envs,
+#zzv .side.cfg-stack > #panel-skills,
+#zzv .side.cfg-stack > #panel-mcp,
+#zzv .side.cfg-stack > #panel-models { flex: 1 1 auto; height: auto; min-height: 0 }
 #zzv .phead { height: 30px; display: flex; align-items: center; gap: 1px; padding: 0 8px 0 12px;
   font-size: 10.5px; letter-spacing: .5px; text-transform: uppercase; color: var(--dim);
   flex: 0 0 auto; border-bottom: 1px solid var(--bd) }
@@ -567,6 +574,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 /* 正文与回合页脚 */
 #zzv .abody { max-width: 100%; font-size: 13px; line-height: 1.75; color: var(--fg); word-break: break-word }
 #zzv .turnfoot { margin-top: 4px; font-size: 10.5px; color: var(--faint); display: flex; gap: 8px; flex-wrap: wrap }
+#zzv .mtime { margin-top: 3px; font-size: 10px; color: var(--faint); letter-spacing: .2px }
 /* 底部常驻运行指示（后台命令运行中） */
 #zzv .runstatus { display: flex; align-items: center; gap: 7px; padding: 1px 0 0;
   font-size: 10.8px; color: var(--dim) }
@@ -728,6 +736,64 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
   font-size: 12.5px; outline: none; font-family: inherit }
 #zzv .zz-modal input:focus { border-color: var(--accent) }
 #zzv .zz-modal .mbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px }
+
+/* 认证对话框：模态内的 AI 认证会话（连接信息源时弹出，完成即自动关闭） */
+#zzv .zz-authdlg { width: 560px; max-width: 94vw; height: 66vh; max-height: 640px; display: flex;
+  flex-direction: column; background: var(--card2); border: 1px solid var(--bd2); border-radius: 10px;
+  box-shadow: 0 18px 44px rgba(0,0,0,.55); overflow: hidden }
+#zzv .zz-authdlg .ahd { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  border-bottom: 1px solid var(--bd); flex: 0 0 auto }
+#zzv .zz-authdlg .ahd .adot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59,130,246,.18); animation: zzpulse 1.4s ease-in-out infinite }
+#zzv .zz-authdlg .ahd .at { font-size: 13px; font-weight: 600; color: var(--fg) }
+#zzv .zz-authdlg .ahd .astate { font-size: 11.5px; color: var(--faint) }
+#zzv .zz-authdlg .ahd .sp { flex: 1 1 auto }
+#zzv .zz-authdlg .ahd .ib { border: 0; background: transparent; color: var(--dim); cursor: pointer;
+  padding: 4px; border-radius: 5px; display: inline-flex; align-items: center }
+#zzv .zz-authdlg .ahd .ib:hover { background: rgba(255,255,255,.08); color: var(--fg) }
+#zzv .zz-authdlg .abody { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 10px }
+#zzv .zz-authdlg .aempty { display: flex; align-items: center; gap: 8px; color: var(--faint);
+  font-size: 12px; padding: 8px 2px }
+#zzv .zz-authdlg .amsg { font-size: 13px; line-height: 1.7; word-break: break-word }
+#zzv .zz-authdlg .amsg.u { align-self: flex-end; max-width: 82%; background: var(--bg);
+  border: 1px solid var(--bd); border-radius: 8px 8px 2px 8px; padding: 6px 10px; color: var(--fg);
+  white-space: pre-wrap }
+#zzv .zz-authdlg .amsg .atext > :first-child { margin-top: 0 }
+#zzv .zz-authdlg .amsg .atext > :last-child { margin-bottom: 0 }
+#zzv .zz-authdlg .athink { display: flex; align-items: center; gap: 6px; color: var(--faint); font-size: 12px }
+#zzv .zz-authdlg .aerr { color: #f87171; font-size: 12.5px; padding: 6px 0 }
+#zzv .zz-authdlg .aretry { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; padding: 10px 12px;
+  border: 1px solid var(--bd); border-radius: 8px; background: rgba(120,120,130,.08) }
+#zzv .zz-authdlg .aretry .artext { font-size: 12.5px; color: var(--dim); line-height: 1.6 }
+#zzv .zz-authdlg .aretry .btn { align-self: flex-start }
+#zzv .zz-authdlg .aspin { width: 12px; height: 12px; border-radius: 50%; flex: 0 0 auto;
+  border: 2px solid var(--bd2); border-top-color: var(--accent); animation: zzspin .7s linear infinite }
+#zzv .zz-authdlg .amsg .askcard { margin: 2px 0 }
+#zzv .zz-authdlg .adfoot { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  border-top: 1px solid var(--bd); flex: 0 0 auto }
+#zzv .zz-authdlg .adfoot .ainput { flex: 1 1 auto; height: 30px; border-radius: 6px; background: var(--bg);
+  border: 1px solid var(--bd2); color: var(--fg); padding: 0 10px; font-size: 12.5px; outline: none;
+  font-family: inherit }
+#zzv .zz-authdlg .adfoot .ainput:focus { border-color: var(--accent) }
+/* 主动任务弹框：方案区 + 底部执行/忽略操作 */
+#zzv .zz-authdlg.zz-prodlg { width: 640px; height: 72vh; max-height: 720px }
+#zzv .zz-prodlg .proplan { flex: 0 0 auto; max-height: 42%; overflow: auto; padding: 10px 14px;
+  border-bottom: 1px solid var(--bd); background: var(--card) }
+#zzv .zz-prodlg .proplan .ppsum { font-size: 12.5px; color: var(--dim); line-height: 1.6; white-space: pre-wrap; word-break: break-word }
+#zzv .zz-prodlg .proplan .ppver { display: flex; align-items: center; gap: 5px; margin-top: 6px; font-size: 11.5px;
+  color: var(--faint); line-height: 1.5 }
+#zzv .zz-prodlg .proplan .ppver i { flex: 0 0 auto }
+#zzv .zz-prodlg .proplan .ppstept { margin-top: 8px; font-size: 11px; color: var(--faint) }
+#zzv .zz-prodlg .proplan .ppsteps { margin: 4px 0 0; padding-left: 20px; font-size: 12px; color: var(--dim); line-height: 1.6 }
+#zzv .zz-prodlg .proplan .ppsteps li { margin: 2px 0; word-break: break-word }
+#zzv .zz-prodlg .adfoot .pdacts { display: flex; align-items: center; gap: 6px; flex: 0 0 auto }
+#zzv .zz-prodlg .adfoot .pdacts .btn { white-space: nowrap }
+#zzv .zz-prodlg .adfoot .pdhint { font-size: 11.5px; color: var(--faint); white-space: nowrap }
+#zzv .zz-prodlg .adfoot .pdhint.done { color: var(--ok, #4ade80) }
+#zzv .zz-prodlg .adfoot .pdhint.err { color: #f87171 }
+@keyframes zzspin { to { transform: rotate(360deg) } }
+@keyframes zzpulse { 0%,100% { opacity: .55 } 50% { opacity: 1 } }
 #zzv .zz-ctx { position: fixed; z-index: 120; min-width: 160px; background: var(--card2);
   border: 1px solid var(--bd2); border-radius: 6px; padding: 4px; box-shadow: 0 10px 26px rgba(0,0,0,.45) }
 #zzv .zz-ctx button { display: flex; width: 100%; align-items: center; gap: 8px; height: 26px;
@@ -784,3 +850,60 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .zz-remote .rb-content { max-height: 42vh; overflow: auto; margin: 8px 0 0; padding: 10px 12px;
   background: var(--bg); border: 1px solid var(--bd); border-radius: 6px; font-family: var(--mono, monospace);
   font-size: 12px; line-height: 1.55; color: var(--fg); white-space: pre-wrap; word-break: break-word }
+
+/* 新手指引：标题栏入口红点 + 向导浮层 */
+#zzv #onboardDot { min-width: 8px; width: 8px; height: 8px; padding: 0; margin-left: 2px }
+#zzv .onb-mask { position: fixed; inset: 0; z-index: 3000; background: rgba(0,0,0,.5);
+  display: flex; align-items: center; justify-content: center; -webkit-app-region: no-drag }
+#zzv .onb { width: 560px; max-width: 94vw; max-height: 88vh; display: flex; flex-direction: column;
+  background: var(--card2); border: 1px solid var(--bd2); border-radius: 12px;
+  box-shadow: 0 24px 70px rgba(0,0,0,.5); overflow: hidden }
+#zzv .onb-hd { display: flex; align-items: center; gap: 8px; padding: 14px 16px 10px }
+#zzv .onb-hd .onb-title { font-size: 14px; font-weight: 600 }
+#zzv .onb-hd .onb-desc { font-size: 11px; color: var(--faint) }
+#zzv .onb-hd .sp { flex: 1 1 auto }
+#zzv .onb-x { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 14px;
+  padding: 2px 6px; border-radius: 4px }
+#zzv .onb-x:hover { background: rgba(255,255,255,.08); color: var(--fg) }
+#zzv .onb-steps { display: flex; gap: 8px; padding: 0 16px 12px }
+#zzv .onb-step { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--faint);
+  border: 1px solid var(--bd); border-radius: 20px; padding: 2px 10px 2px 3px }
+#zzv .onb-step b { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px;
+  border-radius: 50%; background: var(--bd); font-size: 10px }
+#zzv .onb-step.cur { color: var(--fg); border-color: rgba(45,212,191,.55); background: rgba(45,212,191,.10) }
+#zzv .onb-step.cur b { background: var(--ai); color: #06251f }
+#zzv .onb-step.done { color: var(--ai) }
+#zzv .onb-step.done b { background: rgba(45,212,191,.25); color: var(--ai) }
+#zzv .onb-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 4px 16px 8px }
+#zzv .onb-sec { font-size: 13px; font-weight: 600; margin: 4px 0 8px }
+#zzv .onb-hint { font-size: 11.5px; color: var(--faint); line-height: 1.6; margin-bottom: 10px }
+#zzv .onb-line { font-size: 11.5px; color: var(--faint); margin-top: 8px; display: flex; gap: 6px;
+  align-items: center; flex-wrap: wrap }
+#zzv .onb-line a { color: var(--brand); text-decoration: none }
+#zzv .onb-grid { display: grid; grid-template-columns: 92px 1fr; gap: 8px 10px; align-items: center }
+#zzv .onb-grid label { font-size: 11.5px; color: var(--dim); text-align: right }
+#zzv .onb-in { height: 30px; border-radius: 6px; background: var(--card); border: 1px solid var(--bd2);
+  color: var(--fg); padding: 0 9px; font-size: 12px; outline: none }
+#zzv .onb-in:focus { border-color: var(--accent) }
+#zzv .onb-in:disabled { color: var(--faint); opacity: .85 }
+#zzv .onb-list { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 }
+#zzv .onb-row { display: flex; align-items: center; gap: 9px; padding: 8px 10px;
+  border: 1px solid var(--bd); border-radius: 8px; font-size: 12.5px; cursor: pointer }
+#zzv .onb-row input { cursor: pointer }
+#zzv .onb-row .nm { flex: 1 1 auto }
+#zzv .onb-row:has(input:checked) { border-color: rgba(57,148,188,.5); background: rgba(57,148,188,.08) }
+#zzv .onb-tag { font-size: 10px; color: var(--faint); border: 1px solid var(--bd); border-radius: 9px; padding: 0 7px }
+#zzv .onb-tag.ok { color: var(--ok); border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.10) }
+#zzv .onb-skill { border: 1px solid var(--bd); border-radius: 8px; overflow: hidden }
+#zzv .onb-skill > .onb-row { border: 0; border-radius: 0 }
+#zzv .onb-skill-log { border-top: 1px solid var(--bd); background: var(--bg2); max-height: 200px; overflow: auto;
+  padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; color: var(--dim) }
+#zzv .onb-err { font-size: 11.5px; color: #f87171; background: rgba(248,113,113,.08);
+  border: 1px solid rgba(248,113,113,.3); border-radius: 7px; padding: 8px 10px; margin-top: 10px;
+  white-space: pre-wrap; line-height: 1.55 }
+#zzv .onb-err.big { font-size: 12.5px; padding: 12px }
+#zzv .onb-status { font-size: 11.5px; color: var(--brand); margin-top: 10px; min-height: 16px; line-height: 1.5 }
+#zzv .onb-loading { font-size: 12px; color: var(--faint); padding: 16px 0; text-align: center }
+#zzv .onb-ft { display: flex; align-items: center; gap: 8px; padding: 12px 16px 14px; border-top: 1px solid var(--bd) }
+#zzv .onb-ft .sp { flex: 1 1 auto }

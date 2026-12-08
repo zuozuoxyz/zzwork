@@ -143,10 +143,9 @@ export default [
         assert.equal(j.ok, true, '远端问答应成功：' + JSON.stringify(j))
         assert.ok(String(j.answer).includes('被分享任务的信息'), '应返回模型答案：' + j.answer)
 
-        // 会话应是隐藏 ask 会话（不出现在主会话列表）
+        // 只读隔离：远程问答走一次性模型补全，不创建任务会话、不驱动 CLI/工具
         const sessions = await app.store('sessions.list', { taskId: t.id })
-        const ask = sessions.filter((s) => s.kind === 'ask')
-        assert.ok(ask.length >= 1, '应创建隐藏 ask 会话')
+        assert.equal(sessions.filter((s) => s.kind === 'ask').length, 0, '远程只读问答不应创建 ask 会话')
 
         await app.invoke('share', 'task.disable', { taskId: t.id })
       } finally {

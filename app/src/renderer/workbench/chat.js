@@ -604,7 +604,9 @@ export async function renderChat(id, sid) {
         role: 'assistant', kind: 'text', content: '', thinking: live.thinking || '', steps: [],
         parts, plan: Array.isArray(live.plan) ? live.plan : [],
         stream: !asks.length, pending: !asks.length && !parts.length,
-        startedAt: live.startedAt || Date.now(), meta: {}
+        startedAt: live.startedAt || Date.now(),
+        created_at: live.startedAt ? new Date(live.startedAt).toISOString() : new Date().toISOString(),
+        meta: {}
       })
       for (const a of asks) {
         messages.push({
@@ -967,6 +969,15 @@ function footHtml(m, streaming) {
   return bits.map(esc).join(' · ')
 }
 
+// 消息时间标签：今天显示 HH:MM，非今天显示 M-D HH:MM；无效时间返回空串
+function msgTime(iso) {
+  const d = iso ? new Date(iso) : null
+  if (!d || isNaN(d.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes())
+  return d.toDateString() === new Date().toDateString() ? hm : ((d.getMonth() + 1) + '-' + d.getDate() + ' ' + hm)
+}
+
 function askCardHtml(m) {
   const meta = m.meta || {}
   const qs = (meta.input && Array.isArray(meta.input.questions)) ? meta.input.questions : []
@@ -1066,7 +1077,8 @@ function messageHtml(m) {
       .map((a) => `<img class="uimg" src="${esc(a.thumb || a.dataUrl)}"${a.path ? ` data-path="${esc(a.path)}"` : ''} alt="${esc(a.name || '图片')}" title="点击放大">`)
       .join('')
     const textHtml = m.content ? `<div class="bub">${esc(m.content)}</div>` : ''
-    return `<div class="msg u">${textHtml}${imgs ? `<div class="ubatt">${imgs}</div>` : ''}</div>`
+    const t = msgTime(m.created_at)
+    return `<div class="msg u">${textHtml}${imgs ? `<div class="ubatt">${imgs}</div>` : ''}${t ? `<span class="mtime">${esc(t)}</span>` : ''}</div>`
   }
   if (m.pending) {
     return `<div class="msg a"><div class="pendthink"><span class="tspin"></span><span>思考中…</span></div></div>`
@@ -1074,7 +1086,12 @@ function messageHtml(m) {
   const streaming = !!m.stream
   const plan = m.plan || (m.meta && m.meta.plan) || []
   const foot = footHtml(m, streaming)
-  return `<div class="msg a"><div class="parts">${renderParts(partsOf(m), streaming, plan)}</div>${foot ? `<div class="turnfoot">${foot}</div>` : ''}</div>`
+  const t = msgTime(m.created_at)
+  const footBits = []
+  if (t) footBits.push(esc(t))
+  if (foot) footBits.push(foot)
+  const footLine = footBits.length ? `<div class="turnfoot">${footBits.join(' · ')}</div>` : ''
+  return `<div class="msg a"><div class="parts">${renderParts(partsOf(m), streaming, plan)}</div>${footLine}</div>`
 }
 
 function diffFileHtml(f, i) {
@@ -1348,12 +1365,12 @@ export function handleEvent(ev) {
       }
     }
     const from = messages.length
-    messages.push({ id: ev.messageId, role: 'user', kind: 'text', content: ev.text, meta: { attachments: ev.attachments || [], injected: !!ev.injected } })
+    messages.push({ id: ev.messageId, role: 'user', kind: 'text', content: ev.text, created_at: new Date().toISOString(), meta: { attachments: ev.attachments || [], injected: !!ev.injected } })
     // 立即给出“思考中…”占位，避免执行体启动的几秒空白
     if (running && !messages.some((m) => m.stream)) {
       messages.push({
         role: 'assistant', kind: 'text', content: '', thinking: '', steps: [], parts: [], plan: [],
-        stream: true, pending: true, startedAt: Date.now(), meta: {}
+        stream: true, pending: true, startedAt: Date.now(), created_at: new Date().toISOString(), meta: {}
       })
     }
     renderNew(from)
@@ -1454,12 +1471,13 @@ export function handleEvent(ev) {
     }
     if (last && last.stream) {
       last.stream = false
+      last.created_at = new Date().toISOString() // 以回复完成时间作为该条回复时间
       closeStreamMsg(last, ev)
       rerenderLast()
     } else if (ev.content) {
       const from = messages.length
       messages.push({
-        role: 'assistant', kind: 'text', content: ev.content,
+        role: 'assistant', kind: 'text', content: ev.content, created_at: new Date().toISOString(),
         meta: {
           tokens: ev.tokens, parts: ev.parts, durationMs: ev.durationMs, plan: ev.plan || undefined,
           inputTokens: ev.inputTokens, outputTokens: ev.outputTokens, cachedTokens: ev.cachedTokens
@@ -1525,9 +1543,6 @@ export function handleEvent(ev) {
     emit('keyinfo-updated', { taskId: ev.taskId, content: ev.content })
     return
   }
-  if (type === 'needKey') {
-    toast('未设置 API Key：请在「模型」中为内置聊天配置 Key', 'err', 5000)
-  }
 }
 
 function ensureStreamMsg() {
@@ -1536,7 +1551,7 @@ function ensureStreamMsg() {
     const from = messages.length
     last = {
       role: 'assistant', kind: 'text', content: '', thinking: '', steps: [], parts: [], plan: [],
-      stream: true, startedAt: Date.now(), meta: {}
+      stream: true, startedAt: Date.now(), created_at: new Date().toISOString(), meta: {}
     }
     messages.push(last)
     renderNew(from)
@@ -1759,11 +1774,11 @@ async function updateMention() {
   renderMention()
 }
 
-// 可 @ 引用的其他任务（排除当前任务与看板短任务）；按名称/简介过滤；work 在前、code 在后
+// 可 @ 引用的其他任务（排除当前任务、看板短任务、笔记库与主动任务等内部隐藏任务）；按名称/简介过滤；work 在前、code 在后
 function otherTaskItems(filter) {
   const f = String(filter || '').toLowerCase()
   const list = (state.tasks || [])
-    .filter((t) => t.id !== taskId && (t.scope || 'long') !== 'board' && !isNotesVault(t))
+    .filter((t) => t.id !== taskId && (t.scope || 'long') !== 'board' && t.scope !== 'proactive' && !isNotesVault(t))
     .filter((t) => !f || String(t.name || '').toLowerCase().includes(f) || String(t.brief || '').toLowerCase().includes(f))
     .slice(0, f ? 14 : 12)
   const isCode = (t) => t.type === 'code'

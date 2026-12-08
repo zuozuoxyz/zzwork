@@ -160,6 +160,7 @@ export class App {
       LOCALAPPDATA: this.sb.localAppData,
       ZZWORK_DB_PATH: path.join(this.sb.data, 'zzwork.db'),
       ZZWORK_TEST_AUTOCONFIRM: '1',
+      ZZWORK_TEST_AUTH_NOBROWSER: '1',
       ZZWORK_TEST_PICK_DIR: this.sb.pick,
       ZZWORK_TEST_PICK_FILE: this.sb.pickFile,
       ZZWORK_TEST_INSTALL_LOG: this.sb.installLog

@@ -121,7 +121,7 @@ export async function renderBoard() {
   refreshIcons()
 }
 
-// 本机环境里已安装可用的执行体 id 集合（含 builtin）；无识别结果返回 null（不过滤）
+// 本机环境里已安装可用的执行体 id 集合；无识别结果返回 null（不过滤）
 async function localAvailableAgentIds() {
   const localEnv = state.envs.find((e) => e.kind === 'local') || { id: 'local', kind: 'local', config: {} }
   let det = state.detected[localEnv.id]
@@ -142,7 +142,7 @@ async function renderSide() {
   try { cfg = await boardInvoke('config') } catch {}
   const allowedModels = modelsForAgent(cfg.agent_id)
   const dflt = allowedModels.find((m) => m.is_default) || allowedModels[0] || null
-  const allAgents = state.agents.length ? state.agents : [{ id: 'builtin', name: '内置模型聊天', kind: 'builtin' }]
+  const allAgents = state.agents.length ? state.agents : [{ id: 'claude-code', name: 'Claude Code', kind: 'cli' }]
   const okIds = await localAvailableAgentIds()
   const availAgents = okIds ? allAgents.filter((a) => a.kind === 'external' || okIds.has(a.id)) : allAgents
   const agents = availAgents.length ? availAgents : allAgents
@@ -160,7 +160,7 @@ async function renderSide() {
 
   el.innerHTML = `<div class="bside-cfg">
     <div class="bsc-sub">统一作用于看板内所有卡片</div>
-    <label class="bsc-k">模型（内置聊天）</label>
+    <label class="bsc-k">模型</label>
     <select class="sel2" id="boardModelSel">
       <option value="" ${cfg.model_id ? '' : 'selected'}>（默认：${dflt ? esc(dflt.name) : '未配置'}）</option>
       ${modelGroupsHtml(cfg.agent_id, cfg.model_id)}

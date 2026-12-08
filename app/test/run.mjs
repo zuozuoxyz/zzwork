@@ -10,6 +10,7 @@ const CASE_FILES = [
   'envs.mjs',
   'skills-mcp.mjs',
   'models.mjs',
+  'auth.mjs',
   'info.mjs',
   'files.mjs',
   'changes.mjs',
@@ -34,7 +35,10 @@ const CASE_FILES = [
   'notes-tabs.mjs',
   'notes-sort.mjs',
   'notes-trash.mjs',
-  'notes-changes.mjs'
+  'notes-changes.mjs',
+  'onboarding.mjs',
+  'proactive.mjs',
+  'backup.mjs'
 ]
 
 const filter = process.argv[2] || ''
