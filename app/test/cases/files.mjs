@@ -456,5 +456,97 @@ export default [
         await app.click('#ftRefresh')
       }
     }
+  },
+  {
+    name: '磁盘改动后自动刷新文件树，切回已打开文件读取最新内容',
+    async run(app) {
+      await ensureTask(app, '主任务改名')
+      await selectTask(app, '主任务改名')
+      const t = await task(app, '主任务改名')
+      const a = path.join(t.path, 'auto-refresh.txt')
+      const b = path.join(t.path, 'reload-target.txt')
+      fs.writeFileSync(a, 'A 内容\n')
+      fs.writeFileSync(b, '旧内容\n')
+      try {
+        // 外部新增文件：不点刷新，文件树应自动出现
+        await app.waitFor(`[...document.querySelectorAll('#filesTree .fr')].some(r=>r.textContent.includes('auto-refresh.txt'))`, 12000, '文件树自动刷新')
+        await openFromTree(app, 'reload-target.txt')
+        await app.waitFor(`(document.querySelector('#editorHost .view-lines')||{}).textContent?.includes('旧内容')`, 15000, '打开目标文件')
+        await openFromTree(app, 'auto-refresh.txt')
+        await app.waitFor(`(document.querySelector('#editorHost .view-lines')||{}).textContent?.includes('A 内容')`, 15000, '打开另一个文件')
+        // 外部改写目标文件后切回该 tab（不点刷新）→ 应直接显示磁盘最新内容
+        fs.writeFileSync(b, '新内容\n')
+        await app.clickText('.tab[data-file]', 'reload-target.txt')
+        await app.waitFor(`(document.querySelector('#editorHost .view-lines')||{}).textContent?.includes('新内容')`, 15000, '切回后读取磁盘最新内容')
+      } finally {
+        fs.rmSync(a, { force: true })
+        fs.rmSync(b, { force: true })
+        await app.click('#ftRefresh')
+      }
+    }
+  },
+  {
+    name: '拖拽复制：copyInto 复制文件/文件夹并自动处理同名',
+    async run(app) {
+      await ensureTask(app, '主任务改名')
+      const t = await task(app, '主任务改名')
+      const src = path.join(t.path, 'copy-src')
+      const dst = path.join(t.path, 'copy-dst')
+      fs.rmSync(src, { recursive: true, force: true })
+      fs.rmSync(dst, { recursive: true, force: true })
+      fs.mkdirSync(path.join(src, 'sub'), { recursive: true })
+      fs.mkdirSync(dst, { recursive: true })
+      fs.writeFileSync(path.join(src, 'a.txt'), 'A')
+      fs.writeFileSync(path.join(src, 'sub', 'b.txt'), 'B')
+      try {
+        const r1 = await app.invoke('fs', 'copyInto', { destDir: dst, paths: [path.join(src, 'a.txt'), src] })
+        assert.equal(r1.copied, 2, JSON.stringify(r1))
+        assert.ok(fs.existsSync(path.join(dst, 'a.txt')), '文件应复制')
+        assert.ok(fs.existsSync(path.join(dst, 'copy-src', 'sub', 'b.txt')), '文件夹应递归复制')
+        assert.ok(fs.existsSync(path.join(src, 'a.txt')), '复制后源应保留')
+        const r2 = await app.invoke('fs', 'copyInto', { destDir: dst, paths: [path.join(src, 'a.txt')] })
+        assert.equal(r2.copied, 1)
+        assert.ok(fs.existsSync(path.join(dst, 'a (2).txt')), '同名应生成副本 a (2).txt')
+        const r3 = await app.invoke('fs', 'copyInto', { destDir: path.join(src, 'sub'), paths: [src] })
+        assert.equal(r3.copied, 0, '不应复制到自身子目录')
+        assert.equal(r3.failed.length, 1)
+      } finally {
+        fs.rmSync(src, { recursive: true, force: true })
+        fs.rmSync(dst, { recursive: true, force: true })
+      }
+    }
+  },
+  {
+    name: '拖拽复制：Alt 拖到文件夹生成副本（源保留）',
+    async run(app) {
+      await ensureTask(app, '主任务改名')
+      await selectTask(app, '主任务改名')
+      const t = await task(app, '主任务改名')
+      const file = path.join(t.path, 'drag-copy.txt')
+      const dir = path.join(t.path, 'drag-copy-dir')
+      fs.writeFileSync(file, 'drag')
+      fs.mkdirSync(dir, { recursive: true })
+      const copied = path.join(dir, 'drag-copy.txt')
+      try {
+        await app.click('#ftRefresh')
+        await app.waitFor(`(() => { const rs=[...document.querySelectorAll('#filesTree .fr')]; return rs.some(r=>r.title==='drag-copy.txt') && rs.some(r=>r.title==='drag-copy-dir') })()`, 8000, '文件与文件夹出现')
+        await app.call(() => {
+          const rows = [...document.querySelectorAll('#filesTree .fr')]
+          const src = rows.find((r) => r.title === 'drag-copy.txt')
+          const dst = rows.find((r) => r.title === 'drag-copy-dir')
+          const dt = new DataTransfer()
+          src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+          dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }))
+          dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }))
+          return true
+        })
+        await app.waitFor(`(async () => !!(await window.zzwork.invoke('fs','exists',{ path: ${JSON.stringify(copied)} })))()`, 10000, '副本写入目标目录')
+        assert.ok(fs.existsSync(file), '源文件应保留')
+      } finally {
+        fs.rmSync(file, { force: true })
+        fs.rmSync(dir, { recursive: true, force: true })
+        await app.click('#ftRefresh')
+      }
+    }
   }
 ]

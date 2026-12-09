@@ -49,6 +49,11 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
 #zzv .titlebar .cmd, #zzv .titlebar input, #zzv .titlebar button { -webkit-app-region: no-drag }
 #zzv .mark { width: 15px; height: 15px; display: block; flex: 0 0 auto }
 #zzv .brand { color: var(--fg); font-weight: 500 }
+/* macOS：原生红绿灯在左上角。左侧让出按钮区，品牌（图标 + zzwork）改放到右侧；
+   右侧也不再需要 Windows titleBarOverlay 的 138px 预留。 */
+html[data-platform="darwin"] #zzv .titlebar { padding: 0 12px 0 78px }
+html[data-platform="darwin"] #zzv .titlebar .mark { order: 20; margin-left: 10px }
+html[data-platform="darwin"] #zzv .titlebar .brand { order: 21; margin-right: 2px }
 /* 当前任务名：标题栏正中，绝对定位保证相对整行水平居中（不受左右内容宽度影响） */
 #zzv .title-task { position: absolute; left: 50%; transform: translateX(-50%); max-width: 34vw;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); opacity: .92;

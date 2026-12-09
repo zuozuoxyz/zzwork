@@ -202,7 +202,8 @@ function ensureMounted(pane) {
     fontSize: 12,
     lineHeight: 1.15,
     scrollback: 5000,
-    fontFamily: 'Consolas, "Cascadia Mono", Menlo, monospace',
+    // 末尾补 CJK 字体：Menlo/Consolas 缺中文字形时按字符回退，避免终端里中文变方框
+    fontFamily: 'Consolas, "Cascadia Mono", Menlo, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", monospace',
     theme: termTheme()
   })
   const fit = new FitAddon()

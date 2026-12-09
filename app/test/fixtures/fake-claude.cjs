@@ -99,6 +99,13 @@ function emitMain(raw, imgs, imgInfo) {
   }
   // [[OVERFLOW]]：仅在「续接既有会话（--resume）」时报 MaaS 400；压缩后重试（无 --resume）正常回复
   if (rawText.indexOf('[[OVERFLOW]]') >= 0 && process.argv.includes('--resume')) { emitOverflow(); return }
+  // [[RESUME_MISSING]]：模拟存着的执行体会话在 CLI 侧已不存在（换环境/清理缓存/会话被删）。
+  // 带 --resume 时以退出码 1 + stderr 报「找不到会话」；宿主应丢弃 sid 重建会话重试（重试不带 --resume，正常回复）。
+  if (rawText.indexOf('[[RESUME_MISSING]]') >= 0 && process.argv.includes('--resume')) {
+    process.stderr.write('No conversation found with session ID: gone-session-xyz\n')
+    process.exit(1)
+    return
+  }
   out({ type: 'system', subtype: 'init', session_id: 'fake-claude-session' })
   out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'CLAUDE-THINK 先理解输入' } } })
   out({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'CLAUDE-THINK 先理解输入' }] } })

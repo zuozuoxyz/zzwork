@@ -1339,6 +1339,8 @@ export function handleEvent(ev) {
     })
     renderNew(from)
     scrollBottom(true)
+    // 本回合有文件改动：刷新文件树并重读未修改的已打开文件（远程任务没有本地 watcher，靠这里兜底）
+    emit('files-changed')
     return
   }
   if (type === 'ask') {

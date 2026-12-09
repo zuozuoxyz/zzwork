@@ -8,6 +8,14 @@ import { toast } from '../components/toast.js'
 const isLocalPath = (p) => !!p && !/^ssh:\/\//i.test(p) && !/^\\\\wsl/i.test(p)
 const normPath = (p) => String(p || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
 const underDir = (p, dir) => !!dir && normPath(p).startsWith(normPath(dir) + '\\')
+// 内部任务使用固定管理目录，不能随工作目录迁移（主进程同样会跳过）
+const isInternalTask = (t) => {
+  const scope = (t && (t.scope || t.type)) || ''
+  if (scope === 'note' || scope === 'onboard' || scope === 'proactive') return true
+  let m = t && t.meta
+  if (typeof m === 'string') { try { m = JSON.parse(m || '{}') } catch { m = {} } }
+  return !!(m && (m.notesVault || m.onboarding || m.proactiveRole))
+}
 
 async function migrateTasks(payload) {
   let r
@@ -33,7 +41,10 @@ export async function renderSettings() {
   const autoAi = (await store('settings.get', { key: 'ui:autoOpenAi', dflt: '1' })) !== '0'
   const defType = await store('settings.get', { key: 'newTask:type', dflt: 'work' })
   const netProxy = (await store('settings.get', { key: 'net:proxy', dflt: '' })) || ''
-  const outsiders = state.tasks.filter((t) => isLocalPath(t.path) && workdir && !underDir(t.path, workdir))
+  // 主进程统一判定：排除笔记库/新手指引/主动任务等内部任务与不存在/跨平台的目录，
+  // 避免「迁移了却马上又出现」以及把笔记库目录搬走导致笔记消失。
+  let outsiders = []
+  try { outsiders = (await store('workdir.outsiders', { workdir })) || [] } catch {}
   let appVer = ''
   try { appVer = (await invoke('update', 'version')) || '' } catch {}
 
@@ -68,7 +79,7 @@ export async function renderSettings() {
     const dir = await dialog('openDirectory')
     if (!dir) return
     const old = (await store('workdir.get')) || ''
-    const affected = state.tasks.filter((t) => isLocalPath(t.path) && underDir(t.path, old))
+    const affected = state.tasks.filter((t) => isLocalPath(t.path) && underDir(t.path, old) && !isInternalTask(t))
     if (affected.length) {
       const ok = await dialog('confirm', {
         message: `有 ${affected.length} 个任务位于原工作目录下`,

@@ -100,6 +100,48 @@ function taskRoots() {
 
 const isRemoteTaskPath = (p) => /^ssh:\/\//i.test(p) || /^\\\\wsl/i.test(p)
 
+function parseTaskMeta(m) {
+  try { return typeof m === 'string' ? JSON.parse(m || '{}') : (m || {}) } catch { return {} }
+}
+
+// 内部任务（笔记库 / 新手指引 / 主动任务）的目录是各服务固定的管理位置：
+// 迁移它只会把数据搬走，而服务下次启动又把任务路径改回固定位置，表现为「笔记/会话全都不见了」。
+function isInternalTask(t) {
+  if (!t) return false
+  const scope = t.scope || 'long'
+  if (scope === 'note' || scope === 'onboard' || scope === 'proactive') return true
+  const m = parseTaskMeta(t.meta)
+  return !!(m.notesVault || m.onboarding || m.proactiveRole)
+}
+
+// 当前平台上真实存在的本地绝对路径；另一平台的绝对路径（如 macOS 上的 D:\...）不参与迁移
+function isLocalTaskPath(p) {
+  const s = String(p || '')
+  if (!s || isRemoteTaskPath(s)) return false
+  if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(s)) return false
+  return path.isAbsolute(s)
+}
+
+const isMigratableTask = (t) => !!t && !!t.path && !isInternalTask(t) && isLocalTaskPath(t.path)
+
+// 工作目录之外、且确实存在可迁移目录的任务（设置页提示用）
+function listOutsiders(payload) {
+  const S = getStore()
+  const to = path.resolve(String((payload && payload.workdir) || S.workdir || ''))
+  if (!to) return []
+  const pref = to.toLowerCase() + path.sep
+  const out = []
+  for (const t of S.listTasks()) {
+    if (!isMigratableTask(t)) continue
+    const src = path.resolve(t.path)
+    const low = src.toLowerCase()
+    if (low === to.toLowerCase() || low.startsWith(pref)) continue
+    if (!fs.existsSync(src)) continue
+    out.push({ id: t.id, name: t.name, path: t.path })
+  }
+  return out
+}
+
 // 迁移任务目录：默认迁移 from 下的任务；传 ids 时迁移指定任务（移动到 to/<原目录名>）
 function migrateTaskDirs(payload) {
   const S = getStore()
@@ -111,8 +153,16 @@ function migrateTaskDirs(payload) {
   const result = { moved: [], skipped: [] }
   const destTaken = new Set(S.listTasks().map((t) => (t.path ? path.resolve(t.path).toLowerCase() : '')))
   for (const t of S.listTasks()) {
-    if (!t.path || isRemoteTaskPath(t.path)) continue
+    if (!t.path) continue
     if (ids && !ids.has(t.id)) continue
+    if (isInternalTask(t)) {
+      if (ids) result.skipped.push({ name: t.name, reason: '内部任务目录不在迁移范围' })
+      continue
+    }
+    if (!isLocalTaskPath(t.path)) {
+      if (ids) result.skipped.push({ name: t.name, reason: '不是当前平台的本地目录' })
+      continue
+    }
     const src = path.resolve(t.path)
     let rel = ''
     if (!ids) {
@@ -153,6 +203,7 @@ function handlers() {
     'settings.set': (p) => S().setSetting(p.key, p.value),
     'workdir.get': () => S().workdir,
     'workdir.migrate': (p) => migrateTaskDirs(p),
+    'workdir.outsiders': (p) => listOutsiders(p),
 
     'agents.list': () => S().listAgents(),
     'agents.save': (p) => S().saveAgents(p.list),

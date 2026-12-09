@@ -81,7 +81,13 @@ git push origin v0.6.7
 
 产物：Windows `zzwork-<version>-setup.exe`（另有 portable / zip）、macOS（Apple Silicon）
 `zzwork-<version>-mac-arm64.dmg`（另有 zip）、Linux `zzwork-<version>-x86_64.AppImage`（另有 deb / tar.gz）。
-mac 包未签名，首次打开需右键 →「打开」；Linux AppImage 首次需 `chmod +x` 后运行。
+mac 包使用 ad-hoc 签名（未做 Apple 公证），首次打开需右键 →「打开」；若提示「已损坏，无法打开」，先清除隔离属性后再打开：
+
+```bash
+xattr -cr /Applications/zzwork.app
+```
+
+Linux AppImage 首次需 `chmod +x` 后运行。
 
 ## 数据位置
 

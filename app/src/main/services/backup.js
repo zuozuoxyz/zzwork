@@ -36,6 +36,12 @@ const isLocal = (p) => !!p && !/^ssh:\/\//i.test(p) && !/^\\\\wsl/i.test(p)
 const isNotesVault = (t) => !!t && (t.type === 'note' || t.scope === 'note')
 const stampNow = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
 const sanitizeName = (s) => String(s || 'task').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '').trim() || 'task'
+// 归档可能来自另一平台（如 Windows 的 D:\... 在 macOS 上导入）：按 / 和 \ 两种分隔符取末段。
+// 只用 path.basename 会把整条异平台路径当成文件名，导入后生成 D__zzwork_xxx 这类目录。
+const baseNameAny = (p) => {
+  const parts = String(p || '').replace(/\\/g, '/').split('/').filter(Boolean)
+  return parts.length ? parts[parts.length - 1] : ''
+}
 
 function docsDir() {
   try { return app.getPath('documents') } catch { return os.homedir() }
@@ -181,7 +187,7 @@ async function planImport(zipPath, targetRoot) {
   try {
     for (const t of manifest.tasks || []) {
       if (!t.included || !t.archivedAs) continue
-      const base = sanitizeName(path.basename(t.oldPath || '') || t.name || t.id)
+      const base = sanitizeName(baseNameAny(t.oldPath) || t.name || t.id)
       let dest = path.join(targetRoot, base)
       let k = 2
       while (used.has(dest.toLowerCase())) dest = path.join(targetRoot, base + '-' + (k++))

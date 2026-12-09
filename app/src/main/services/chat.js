@@ -1434,6 +1434,16 @@ function isContextOverflow(agent, content) {
   return /(internal MaaS component|invalid_request|请求不合法|request body|request format|maximum context|context length|too many tokens|token limit)/i.test(t)
 }
 
+// 判断一次 CLI 失败是否为「本地记着的执行体会话已不存在」。
+// 典型场景：换了环境（本机/WSL/SSH）、CLI 会话缓存被清理、会话文件被删——仍带着旧 sid 去 --resume，
+// CLI 直接以非零码退出（如 claude：No conversation found with session ID）。命中后应丢弃 sid、重建会话重试一次。
+function isResumeMissing(content) {
+  const t = String(content || '')
+  if (!t) return false
+  return /No conversation found with session ID/i.test(t)
+    || /(?:session|conversation)[^\n]{0,60}(?:not found|does not exist|no longer exists|不存在)/i.test(t)
+}
+
 // CLI 把模型/鉴权错误当普通输出（退出码仍为 0）时，转成明确的错误提示
 const CLI_FAIL_RE = /Error:\s*(This model is not available in your country|身份验证失败)|Not logged in|Please run \/login/i
 const CLI_OVERFLOW_RE = /API Error:\s*400[\s\S]*?(internal MaaS component|invalid_request|请求不合法|request body|request format)/i
@@ -1510,7 +1520,7 @@ async function recordAbortedTurn({ S, task, session, runId, env, turnStartP, ste
   return { note, files }
 }
 
-async function runCli({ runId, task, session, agent, changes: ch, prompt, env, turnStartP, attachments, depth = 0, retriedOverflow = false }) {
+async function runCli({ runId, task, session, agent, changes: ch, prompt, env, turnStartP, attachments, depth = 0, retriedOverflow = false, retriedResume = false }) {
   const S = getStore()
   const stream = makeStream({ taskId: task.id, sessionId: session.id, runId })
   const post2 = stream.emit
@@ -1537,6 +1547,11 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   // 看板任务：无人实时坐等，禁止交互式提问；待确认的问题作为结论输出，回合结束后卡片转待审核
   if ((task.scope || 'long') === 'board') {
     extraParts.push('【看板任务约束】这是看板自动执行的任务，没有用户实时坐等回答，不要使用任何交互式提问工具。若遇到必须由用户确认/决策的问题，直接把问题本身与你的建议结论写清楚作为回复输出，然后结束本轮；系统会把卡片转「待审核」，由用户在卡片上处理。')
+  }
+  // 新手指引安装：用户期望「自动装好」，不允许逐项询问/等待选择。
+  // 分支时按稳妥默认继续，必须人工完成的步骤在结论里列清单。
+  if ((task.scope || 'long') === 'onboard') {
+    extraParts.push('【新手指引安装约束】这是新手指引的自动安装流程，用户已开启自动放行，不希望被逐项询问。不要使用任何交互式提问/确认工具，也不要等待用户选择；遇到分支时按最稳妥、可回退的默认方案继续（如优先免 sudo、优先官方预编译包、无法判断时跳过非必需步骤）。确实必须由用户手动完成的步骤（如网页授权/PAT），写进最终回复的「需要你完成」清单后结束本轮。')
   }
   const mem = await readMemory(task)
   if (mem) extraParts.push('【任务记忆】\n' + mem.slice(0, 2000))
@@ -1872,6 +1887,16 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     scheduleTurnDiff({ task, session, runId, env, turnStartP })
   } catch (e) {
     const reason = (e && e.message) || '本轮执行中断'
+    // 存着的执行体会话在 CLI 侧已不存在（换环境/清理缓存/会话被删）：丢弃 sid，
+    // 用「摘要 + 最近对话」重建会话并重试一次；否则同一错误会永久复现（如新手指引反复「未能确认安装」）。
+    const sidKey = 'sid:' + agent.id
+    if (!retriedResume && meta[sidKey] && isResumeMissing(reason)) {
+      try { stream.flush() } catch {}
+      post2({ type: 'reset' })
+      try { sessionMetaUpdate(S, session.id, { [sidKey]: '' }) } catch {}
+      const freshSession = S.getSession(session.id) || session
+      return runCli({ runId, task, session: freshSession, agent, changes: ch, prompt, env, turnStartP, attachments, depth, retriedOverflow, retriedResume: true })
+    }
     const partial = acc.trim()
     // 中断（看门狗自动中止 / 手动停止 / 报错）前已生成的内容不丢弃：
     // 落库并标注中断原因；手动停止时额外沉淀「已执行操作 + 已改动文件」，

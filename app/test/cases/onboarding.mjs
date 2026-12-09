@@ -7,7 +7,7 @@ import { setView } from './_helpers.mjs'
 
 // 本地 mock 的 vas-api：OAuth 登录 + /api/zzwork/onboarding/guide + /v1/messages 模型连通性测试。
 // guideFail 用于验证「引导配置加载失败 → 重试」路径（先失败，点重试前再放开）。
-const mockState = { guideFail: true, base: '', guideAuth: [] }
+const mockState = { guideFail: true, base: '', guideAuth: [], skillCommands: null }
 let mock = null
 
 const b64url = (buf) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -33,9 +33,9 @@ function guidePayload(base) {
       { id: 'opencode', name: 'opencode', default: false }
     ],
     skills: [
-      { id: 'lark-auth-check', name: '飞书 Skill', command: 'echo lark' },
-      { id: 'meegle', name: '飞书项目 Skill', command: 'echo meegle' },
-      { id: 'jira-cli', name: 'jira Skill', command: 'echo jiracli' }
+      { id: 'lark-auth-check', name: '飞书 Skill', command: (mockState.skillCommands && mockState.skillCommands['lark-auth-check']) || 'echo lark' },
+      { id: 'meegle', name: '飞书项目 Skill', command: (mockState.skillCommands && mockState.skillCommands.meegle) || 'echo meegle' },
+      { id: 'jira-cli', name: 'jira Skill', command: (mockState.skillCommands && mockState.skillCommands['jira-cli']) || 'echo jiracli' }
     ]
   }
 }
@@ -266,6 +266,36 @@ export default [
 
       await app.click('.onb-x')
       await app.waitFor(`!document.querySelector('.onb-mask')`, 5000, '关闭向导')
+    }
+  },
+  {
+    name: '新手指引：安装中的提问被自动拒绝并继续（不阻塞）',
+    async run(app, sb) {
+      // 该目录在上一用例中被预置为「已安装」，这里清掉以便重新走安装流程
+      fs.rmSync(path.join(sb.home, '.agents', 'skills', 'lark-auth-check'), { recursive: true, force: true })
+      // 命令里带 [[ASK]]：假 claude 会发起 AskUserQuestion；新手指引应拒绝提问、让回合自行继续
+      mockState.skillCommands = { 'lark-auth-check': '[[ASK]] 安装需要确认' }
+      try {
+        await setView(app, 'account')
+        await app.click('.item[data-vendor="nio"]')
+        await app.waitFor(() => !!document.querySelector('#accOnboard'), 8000, '运行新手指引按钮')
+        await app.click('#accOnboard')
+        await app.waitFor(() => !!document.querySelector('#onbAgentsNext'), 40000, '进入智能体步骤')
+        await app.click('#onbAgentsNext')
+        await app.waitFor(() => !!document.querySelector('#onbSkillList'), 15000, '进入 Skills 步骤')
+
+        await app.click('#onbFinish')
+        // 提问被拒绝后执行体应继续跑完（日志里出现它对 control_response 的后续输出），而不是卡在等待回答
+        await app.waitFor(`(document.querySelector('[data-skill-log="lark-auth-check"]').textContent || '').includes('已回答')`, 40000, '拒绝提问后继续执行')
+        assert.equal(await app.exists('.onb-skill .askcard'), false, '引导安装不应渲染交互式提问卡片')
+        // 回合正常结束 → 走安装检测；目录不存在时停留在本步并提示（证明没有因等待回答而挂住）
+        await app.waitFor(`(() => { const e = document.querySelector('#onbSkillErr'); return !!e && !e.hidden })()`, 60000, '安装检测提示')
+
+        await app.click('#onbSkillsSkip')
+        await app.waitFor(`!document.querySelector('.onb-mask')`, 8000, '向导关闭')
+      } finally {
+        mockState.skillCommands = null
+      }
     }
   },
   {

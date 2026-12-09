@@ -36,7 +36,11 @@ portable:
 mac:
   icon: build/icon.png
   category: public.app-category.developer-tools
-  identity: null
+  # Apple Silicon 上完全未签名的应用从 DMG 运行会被 Gatekeeper 判为「已损坏」。
+  # 没有 Developer ID 时使用 ad-hoc 签名（-），保证包内签名有效；
+  # 同时关闭 hardened runtime，避免其库校验拒绝预签名的 Electron 框架。
+  identity: "-"
+  hardenedRuntime: false
   artifactName: zzwork-${version}-mac-${arch}.${ext}
   target:
     - dmg

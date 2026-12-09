@@ -2,7 +2,7 @@
 const fs = require('fs')
 const { exec, execFile } = require('child_process')
 const { scanSkills, scanSkillsRemote, scanMcp, listWslDistros, clearCache, GLOBAL_ENV, skillsRoot, skillRoots, globalMcpPath, parseRemotePath } = require('../../core/envs')
-const { detectAgents, clearDetectCache, KNOWN_AGENTS, envPathShell } = require('../../core/agentRunner')
+const { detectAgentVersions, clearDetectCache, KNOWN_AGENTS, envPathShell } = require('../../core/agentRunner')
 const { runRemote } = require('../../core/sshconn')
 const remotefs = require('./remotefs')
 const secrets = require('./secrets')
@@ -141,12 +141,13 @@ async function detect(envDesc) {
         ids: [],
         error: t.message,
         list: [
-          ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name || a.id, ok: false, pkg: a.pkg || '' }))
+          ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name || a.id, ok: false, pkg: a.pkg || '', current: '' }))
         ]
       }
     }
   }
-  const ids = await detectAgents(env, !!envDesc.force)
+  const versions = await detectAgentVersions(env, !!envDesc.force)
+  const ids = Object.keys(versions)
   // 本机探测偶发为空（并发子进程 / --version 超时）：若已有可用缓存，保留缓存，
   // 别把「全部已安装」误显示成「全部未安装」。手动刷新（force）时以真实结果为准。
   if (env.kind === 'local' && !envDesc.force && !ids.length) {
@@ -160,7 +161,7 @@ async function detect(envDesc) {
     }
   }
   const list = [
-    ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name || a.id, ok: ids.includes(a.id), pkg: a.pkg || '' }))
+    ...KNOWN_AGENTS.map((a) => ({ id: a.id, name: a.name || a.id, ok: ids.includes(a.id), pkg: a.pkg || '', current: versions[a.id] || '' }))
   ]
   persist(list)
   return { ids, list }
@@ -178,6 +179,10 @@ function installResult(ok, code, out) {
 }
 function install(envDesc, agentId, opts) {
   return installWithRetry(envDesc, agentId, opts && opts.proxy)
+}
+// 更新已安装执行体：显式装 latest，复用安装的远程/代理/错误归一化逻辑
+function update(envDesc, agentId, opts) {
+  return installWithRetry(envDesc, agentId, opts && opts.proxy, '@latest', true)
 }
 
 // 代理重试：直连安装失败（常见于内网/网络受限下载二进制）时，带上 net:proxy 再试一次。
@@ -229,11 +234,13 @@ function installAttempt(env, base, proxy) {
   })
 }
 
-function installWithRetry(envDesc, agentId, proxy) {
+function installWithRetry(envDesc, agentId, proxy, tag = '', isUpdate = false) {
   const pkg = INSTALL_PKGS[agentId]
-  if (!pkg) return Promise.resolve({ ok: false, output: '该执行体暂不支持一键安装，请手动安装。' })
+  if (!pkg) {
+    return Promise.resolve({ ok: false, output: isUpdate ? '该执行体暂不支持一键更新，请手动更新。' : '该执行体暂不支持一键安装，请手动安装。' })
+  }
   const env = buildEnv(envDesc)
-  const base = `npm install -g ${pkg}`
+  const base = `npm install -g ${pkg}${tag}`
   const px = String(proxy || '').trim()
   return installAttempt(env, base, '').then(async (r) => {
     if (r.ok || !px) return r
@@ -241,6 +248,74 @@ function installWithRetry(envDesc, agentId, proxy) {
     if (r2.ok) return r2
     return { ...r2, output: (String(r2.output || '') + '\n\n已用代理 ' + px + ' 重试，仍失败。').slice(-4000) }
   })
+}
+
+// ---- 最新版本：在目标环境里执行 `npm view <pkg> version`（沿用该环境的 registry/代理），缓存 1 小时 ----
+const latestCache = new Map()
+const LATEST_TTL = 60 * 60 * 1000
+
+function semverOf(s) {
+  const m = String(s || '').match(/(\d+)\.(\d+)\.(\d+)/)
+  return m ? `${m[1]}.${m[2]}.${m[3]}` : ''
+}
+function envKeyOf(env) {
+  return env.kind === 'wsl' ? 'wsl:' + (env.distro || '')
+    : env.kind === 'ssh' ? 'ssh:' + (env.id || (((env.config && env.config.user) || '') + '@' + ((env.config && env.config.host) || '')))
+      : 'local'
+}
+function netProxy() {
+  try { return String(getStore().getSetting('net:proxy', '') || '').trim() } catch { return '' }
+}
+function execOut(cmd, timeout = 20000) {
+  const px = proxyEnv(netProxy())
+  return new Promise((resolve) => {
+    exec(cmd, {
+      timeout, windowsHide: true, maxBuffer: 1024 * 1024,
+      ...(px ? { env: { ...process.env, ...px } } : {})
+    }, (err, stdout, stderr) => resolve(String(stdout || '') + String(stderr || '')))
+  })
+}
+function wslRaw(distro, cmd, timeout = 20000) {
+  const d = /^[\w.-]+$/.test(String(distro || '')) ? distro : ''
+  if (!d) return Promise.resolve('')
+  return new Promise((resolve) => {
+    execFile('wsl.exe', ['-d', d, '--', 'sh', '-c', cmd], { timeout, windowsHide: true, maxBuffer: 1024 * 1024 },
+      (err, stdout) => resolve(String(stdout || '')))
+  })
+}
+async function npmLatest(env, agentId) {
+  const pkg = INSTALL_PKGS[agentId]
+  if (!pkg) return ''
+  if (env.kind === 'ssh' && !env.config.host) return ''
+  const key = envKeyOf(env) + '|' + agentId
+  const hit = latestCache.get(key)
+  if (hit && Date.now() - hit.at < LATEST_TTL) return hit.version
+  const q = posixProxyPrefix(netProxy())
+  let out = ''
+  try {
+    if (env.kind === 'ssh') {
+      const r = await runRemote(env, env.secret || '', q + envPathShell(`npm view ${pkg} version`), 25000)
+      out = String(r.stdout || '') + String(r.stderr || '')
+    } else if (env.kind === 'wsl') {
+      out = await wslRaw(env.config.distro, q + envPathShell(`npm view ${pkg} version`), 25000)
+    } else {
+      out = await execOut(`npm view ${pkg} version`, 25000)
+    }
+  } catch {}
+  const ver = semverOf(out)
+  if (ver) latestCache.set(key, { at: Date.now(), version: ver })
+  return ver
+}
+// UI 只对已安装且有 npm 包名的执行体询问最新版本
+async function latestVersions(payload) {
+  const env = buildEnv(payload || {})
+  const ids = Array.isArray(payload && payload.agents) ? payload.agents : []
+  const out = {}
+  await Promise.all(ids.map(async (id) => {
+    const v = await npmLatest(env, id)
+    if (v) out[id] = v
+  }))
+  return out
 }
 
 function readSkill(file) {
@@ -275,6 +350,7 @@ module.exports = {
   detect,
   test: (p) => testConnection(buildEnv(p || {})),
   install,
+  update,
   homeDir,
   sshKey,
   register(ipcMain) {
@@ -282,6 +358,8 @@ module.exports = {
     ipcMain.handle('zz:env:detect', (_e, p) => detect(p || {}))
     ipcMain.handle('zz:env:test', (_e, p) => testConnection(buildEnv(p || {})))
     ipcMain.handle('zz:env:install', (_e, p) => install(p || {}, p && p.agentId, { proxy: p && p.proxy }))
+    ipcMain.handle('zz:env:update', (_e, p) => update(p || {}, p && p.agentId, { proxy: p && p.proxy }))
+    ipcMain.handle('zz:env:latest', (_e, p) => latestVersions(p || {}))
     ipcMain.handle('zz:env:wsl', () => listWslDistros())
     ipcMain.handle('zz:env:home', (_e, p) => homeDir(p || {}))
     ipcMain.handle('zz:env:clearCache', () => { clearCache(); return true })

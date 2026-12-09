@@ -20,3 +20,4 @@ export const onboard = (method, payload) => invoke('onboard', method, payload ||
 
 export const onChatEvent = (cb) => zz.on('chat:event', cb)
 export const onUpdateEvent = (cb) => zz.on('update:event', cb)
+export const onFsEvent = (cb) => zz.on('fs:changed', cb)

@@ -335,6 +335,24 @@ function remoteDetectCmd() {
   const checks = KNOWN_AGENTS.map((a) => `{ ${a.cmd} --version >/dev/null 2>&1 && echo ${a.id}; }`).join('; ')
   return `env PATH="${REMOTE_AUG_PATH}" sh -c ${JSON.stringify(checks)}`
 }
+// 远端探测（带版本）：每行输出 "id<TAB>版本"，供环境页展示当前版本
+function remoteVersionCmd() {
+  const checks = KNOWN_AGENTS.map((a) =>
+    `{ v=$(${a.cmd} --version 2>&1 | head -n1); [ -n "$v" ] && printf '${a.id}\\t%s\\n' "$v"; }`
+  ).join('; ')
+  return `env PATH="${REMOTE_AUG_PATH}" sh -c ${JSON.stringify(checks)}`
+}
+function parseVersionLines(out) {
+  const map = {}
+  for (const line of String(out || '').split(/\r?\n/)) {
+    const i = line.indexOf('\t')
+    if (i <= 0) continue
+    const id = line.slice(0, i).trim()
+    const ver = line.slice(i + 1).trim()
+    if (ver && KNOWN_AGENTS.some((a) => a.id === id)) map[id] = ver
+  }
+  return map
+}
 // POSIX 单引号转义
 function posixQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`
@@ -351,13 +369,14 @@ function wslOut(distro, script, timeoutMs) {
   })
 }
 
-async function detectAgents(env, force) {
+// 探测执行体并返回 { id: 版本输出 }；detectAgents 沿用同一缓存返回 id 列表
+async function detectAgentVersions(env, force) {
   const key = env.kind === 'wsl' ? `wsl:${env.distro}`
     : env.kind === 'ssh' ? `ssh:${env.id || `${(env.config && env.config.user) || ''}@${env.host || (env.config && env.config.host)}:${(env.config && env.config.port) || 22}`}`
       : 'local'
   const hit = detectCache.get(key)
-  if (!force && hit && Date.now() - hit.at < 60000) return hit.ids
-  let ids = []
+  if (!force && hit && hit.versions && Date.now() - hit.at < 60000) return { ...hit.versions }
+  let versions = {}
   try {
     if (env.kind === 'local') {
       // 并行探测，避免逐个 --version 串行拖慢任务信息页
@@ -366,27 +385,30 @@ async function detectAgents(env, force) {
         if (await commandExists(base)) {
           // 找到不代表能跑（npm shim 可能指向缺失的二进制），用 --version 验证
           const ver = await sh(`"${base}" --version`, 5000)
-          return ver && ver.trim() ? a.id : null
+          return ver && ver.trim() ? [a.id, ver.trim()] : null
         }
         // PATH 上没有：查应用内自装 / GUI 应用随附 CLI 的常见位置
         const exe = await findAgentExe(a.id)
         if (!exe) return null
         const probe = /\.(c?js)$/i.test(exe) ? `node "${exe}" --version` : `"${exe}" --version`
         const ver = await sh(probe, 12000)
-        return ver && ver.trim() ? a.id : null
+        return ver && ver.trim() ? [a.id, ver.trim()] : null
       }))
-      ids = found.filter(Boolean)
+      for (const pair of found) if (pair) versions[pair[0]] = pair[1]
     } else if (env.kind === 'wsl') {
-      const out = await wslOut(env.distro, remoteDetectCmd(), 25000)
-      if (out) for (const a of KNOWN_AGENTS) if (out.split(/\s+/).includes(a.id)) ids.push(a.id)
+      versions = parseVersionLines(await wslOut(env.distro, remoteVersionCmd(), 25000))
     } else if (env.kind === 'ssh') {
       const { runRemote } = require('./sshconn')
-      const r = await runRemote(env, env.secret || '', remoteDetectCmd(), 30000)
-      if (r.stdout) for (const a of KNOWN_AGENTS) if (r.stdout.split(/\s+/).includes(a.id)) ids.push(a.id)
+      const r = await runRemote(env, env.secret || '', remoteVersionCmd(), 30000)
+      versions = parseVersionLines(String(r.stdout || ''))
     }
   } catch {}
-  detectCache.set(key, { at: Date.now(), ids })
-  return ids
+  const ids = Object.keys(versions)
+  detectCache.set(key, { at: Date.now(), ids, versions })
+  return versions
+}
+async function detectAgents(env, force) {
+  return Object.keys(await detectAgentVersions(env, force))
 }
 
 function killTree(child) {
@@ -587,8 +609,10 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
     '--input-format', 'stream-json', '--permission-prompt-tool', 'stdio', '--permission-mode', 'default']
   // 看板卡片任务禁止交互式提问：没人坐等回答，AskUserQuestion 只会让卡片永远卡在进行中。
   // 让模型把待确认的问题作为结论输出，回合正常结束，卡片随之转「待审核」。
+  // 新手指引的自动安装同理：用户要的是「自动装好」，不是逐项确认；必须人工做的步骤写进结论即可。
   const isBoard = !!(task && task.scope === 'board')
-  if (isBoard) args.push('--disallowedTools', 'AskUserQuestion')
+  const isOnboard = !!(task && task.scope === 'onboard')
+  if (isBoard || isOnboard) args.push('--disallowedTools', 'AskUserQuestion')
   if (model) args.push('--model', String(model))
   if (env.kind !== 'local') {
     try {
@@ -750,6 +774,11 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
         // 看板任务即使漏放（例如旧会话残留）也不阻塞：直接拒绝并提示把问题作为结论输出
         if (isBoard) {
           writeControl(rid, { behavior: 'deny', message: '看板任务不支持交互式提问。请直接把需要用户确认的问题作为结论写在回复里，然后结束本轮，不必等待回答。' })
+          return
+        }
+        // 新手指引安装：禁止逐项提问，按稳妥默认继续；必须人工完成的步骤留到最终结论
+        if (isOnboard) {
+          writeControl(rid, { behavior: 'deny', message: '新手指引的自动安装不接受交互式提问。请按最稳妥、可回退的默认方案继续安装；确实必须由用户手动完成的步骤（如网页授权/PAT），写进最终回复的「需要你完成」清单后结束本轮，不必等待回答。' })
           return
         }
         if (!onAsk) { writeControl(rid, { behavior: 'deny', message: '当前无交互界面，无法询问用户。' }); return }
@@ -1106,4 +1135,4 @@ async function runGeneric({ task, agent, prompt, model, envVars, extraArgs, meta
   return { kill: () => killTree(child), child }
 }
 
-module.exports = { runAgent, resolveEnv, detectAgents, clearDetectCache, KNOWN_AGENTS, prepareInjection, envPathShell }
+module.exports = { runAgent, resolveEnv, detectAgents, detectAgentVersions, clearDetectCache, KNOWN_AGENTS, prepareInjection, envPathShell }

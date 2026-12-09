@@ -414,6 +414,9 @@ function appendSkillLog(el, text) {
 function onSkillEvent(log, ev) {
   if (!log || !ev) return
   if (ev.type === 'delta' && ev.text) { appendSkillLog(log, ev.text); return }
+  // 运行失败（执行体报错/未安装/会话失效等）也要写进该项日志：
+  // 否则界面只剩「未检测到安装结果」，用户看不出到底为什么没装上。
+  if (ev.type === 'done' && ev.error) { appendSkillLog(log, '\n✗ 执行失败：' + ev.error + '\n'); return }
   if (ev.type === 'step' && ev.step) {
     const st = ev.step
     const name = String(st.name || st.title || '步骤').trim()
@@ -486,12 +489,19 @@ async function submitSkills() {
 function waitRunDone(taskId, runId, onEv, timeout = 10 * 60 * 1000) {
   return new Promise((resolve) => {
     let off = null
-    const t = setTimeout(() => { try { off && off() } catch {} ; resolve({ timeout: true }) }, timeout)
+    let t = null
+    // 以最近一次进度重新计时：长安装不会因总时长被误判超时（旧实现从开始计时 10 分钟即放弃）
+    const arm = (ms) => {
+      if (t) clearTimeout(t)
+      t = setTimeout(() => { try { off && off() } catch {} ; resolve({ timeout: true }) }, ms)
+    }
     off = onChatEvent((ev) => {
       if (!ev || ev.taskId !== taskId || ev.runId !== runId) return
+      arm(timeout)
       if (onEv) { try { onEv(ev) } catch {} }
-      if (ev.type === 'done') { clearTimeout(t); try { off() } catch {} ; resolve(ev) }
+      if (ev.type === 'done') { if (t) clearTimeout(t); try { off() } catch {} ; resolve(ev) }
     })
+    arm(timeout)
   })
 }
 

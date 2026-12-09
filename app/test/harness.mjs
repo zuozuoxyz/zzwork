@@ -132,8 +132,9 @@ export function prepareSandbox() {
 
   // 假 npm：一键安装只记录调用参数
   const installLog = path.join(TMP_DIR, 'install.log')
+  // npm view <pkg> version 用于「有新版才显示更新」：固定返回 9.9.9，其余命令仍只记录 argv
   fs.writeFileSync(path.join(fakeBin, 'npm.cmd'),
-    `@echo off\r\n>>"%ZZWORK_TEST_INSTALL_LOG%" echo %*\r\necho npm-ok\r\n`)
+    `@echo off\r\nif "%1"=="view" (\r\n  echo 9.9.9\r\n  exit /b 0\r\n)\r\n>>"%ZZWORK_TEST_INSTALL_LOG%" echo %*\r\necho npm-ok\r\n`)
 
   fs.mkdirSync(dirs.shots, { recursive: true })
   return { ...dirs, pickFile, skillDir, fakeBin, localAppData, installLog }

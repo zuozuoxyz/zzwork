@@ -26,6 +26,9 @@ import { initUpdate } from './update.js'
 import { initQuitConfirm } from './lib/quitconfirm.js'
 import { initOnboarding } from './workbench/onboarding.js'
 
+// 平台标记（供标题栏等布局使用）：macOS 原生红绿灯在左上角，品牌区需要改放右侧。
+try { document.documentElement.dataset.platform = (window.zzwork && window.zzwork.platform) || '' } catch {}
+
 const ITEM_VIEW = { env: 'envs', skill: 'skills', mcp: 'mcp', model: 'models', provider: 'models', account: 'account' }
 const ITEM_ICON = { env: 'server', skill: 'file-text', mcp: 'plug', model: 'cpu', provider: 'server', account: 'circle-user' }
 const ITEM_LABEL = { env: '环境', skill: 'Skill', mcp: 'MCP', model: '模型', provider: '提供方', account: '账号' }

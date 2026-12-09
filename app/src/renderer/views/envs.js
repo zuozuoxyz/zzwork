@@ -34,6 +34,69 @@ function envDesc(e) {
 
 function detectKey(id) { return 'zz:detect:' + id }
 
+// 执行体版本：当前版本来自识别结果，最新版本在详情页异步查询（按环境缓存 10 分钟）
+const latestMap = new Map() // env.id -> { at, map: {agentId: version} }
+const LATEST_TTL = 10 * 60 * 1000
+function semverOf(s) {
+  const m = String(s || '').match(/(\d+)\.(\d+)\.(\d+)/)
+  return m ? `${m[1]}.${m[2]}.${m[3]}` : ''
+}
+function cmpVer(a, b) {
+  const pa = String(a).split('.').map((n) => Number(n) || 0)
+  const pb = String(b).split('.').map((n) => Number(n) || 0)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d) return d
+  }
+  return 0
+}
+
+// 拉取最新版本后原地补全行信息：显示「当前 / 最新」，只有最新 > 当前才出现「更新」按钮
+async function loadAgentLatest(env, det, curDefault) {
+  if (!det || !Array.isArray(det.list)) return
+  const installed = det.list.filter((a) => a.ok && a.pkg)
+  if (!installed.length) return
+  const ids = installed.map((a) => a.id)
+  let hit = latestMap.get(env.id)
+  if (!hit || Date.now() - hit.at > LATEST_TTL) {
+    try {
+      const map = await envApi('latest', { ...envDesc(env), agents: ids })
+      hit = { at: Date.now(), map: map || {} }
+      latestMap.set(env.id, hit)
+    } catch { return }
+  }
+  if (!(state.mode === 'item' && state.item && state.item.kind === 'env' && state.item.id === env.id)) return
+  for (const a of installed) {
+    const row = [...document.querySelectorAll('#agentList [data-agent-row]')]
+      .find((r) => r.getAttribute('data-agent-row') === a.id)
+    if (!row) continue
+    const cur = semverOf(a.current)
+    const lat = semverOf(hit.map[a.id])
+    const meta = row.querySelector('.meta')
+    if (meta) {
+      const bits = ['<span style="color:var(--ok)">✓ 已安装</span>']
+      if (cur) bits.push(`<span>当前 ${esc(cur)}</span>`)
+      if (lat) bits.push(`<span>最新 ${esc(lat)}</span>`)
+      if (cur && lat && cmpVer(lat, cur) <= 0) bits.push('<span style="color:var(--faint)">已是最新</span>')
+      if (a.id === curDefault) bits.push('<span class="pill g">默认</span>')
+      meta.innerHTML = bits.join(' ')
+    }
+    const newer = !!(cur && lat && cmpVer(lat, cur) > 0)
+    let btn = row.querySelector('[data-update]')
+    if (newer && !btn) {
+      btn = document.createElement('button')
+      btn.className = 'btn sm'
+      btn.setAttribute('data-update', a.id)
+      btn.title = `npm install -g ${a.pkg}@latest`
+      btn.innerHTML = `${ic('refresh-cw', 11)} 更新`
+      row.appendChild(btn)
+      refreshIcons()
+    } else if (!newer && btn) {
+      btn.remove()
+    }
+  }
+}
+
 function persistDetect(id, list) {
   store('settings.set', { key: detectKey(id), value: JSON.stringify({ list, at: Date.now() }) }).catch(() => {})
 }
@@ -137,10 +200,14 @@ export function renderEnvDetail(env) {
       : `<div class="hint">尚未验证连接。点击「测试连接」确认能否真正连上。</div>`
   const curDefault = (env.config && env.config.defaultAgent) || ''
   const agentRows = det
-    ? det.list.map((a) => `<div class="lrow">${ic('terminal', 14)}<span class="nm">${esc(a.name)}</span>
+    ? det.list.map((a) => {
+      const cur = semverOf(a.current)
+      return `<div class="lrow" data-agent-row="${esc(a.id)}">${ic('terminal', 14)}<span class="nm">${esc(a.name)}</span>
         <span class="meta">${a.ok ? '<span style="color:var(--ok)">✓ 已安装</span>' : '<span style="color:var(--faint)">未安装</span>'}
+        ${a.ok && cur ? `<span>当前 ${esc(cur)}</span>` : ''}
         ${a.id === curDefault && a.ok ? '<span class="pill g">默认</span>' : ''}</span>
-        ${!a.ok && a.pkg ? `<button class="btn sm" data-install="${esc(a.id)}" title="npm install -g ${esc(a.pkg)}">${ic('download', 11)} 安装</button>` : ''}</div>`).join('')
+        ${!a.ok && a.pkg ? `<button class="btn sm" data-install="${esc(a.id)}" title="npm install -g ${esc(a.pkg)}">${ic('download', 11)} 安装</button>` : ''}</div>`
+    }).join('')
     : `<div class="hint">尚未检测。点击「刷新识别」检查 PATH 与常见安装目录。</div>`
   // 默认执行体下拉：优先已安装执行体；保留当前默认（即便未识别）以便看见并可清除
   const okAgents = det ? det.list.filter((a) => a.ok) : []
@@ -171,13 +238,17 @@ export function renderEnvDetail(env) {
     <div id="langList"><div class="hint">检测中…</div></div>
     <div class="sec">Skills<span class="sp"></span><span style="text-transform:none;letter-spacing:0;font-size:10px;color:var(--faint)">来源 .zzwork / .agents / .claude</span></div>
     <div>${skillRows}</div>
+    ${env.kind !== 'local' && conn && !conn.ok ? `<div class="hint" style="color:var(--faint)">账号/密码或主机变更后，请点下方「编辑环境」重新配置。</div>` : ''}
     <div class="sec">操作</div>
     <div class="frow">
+      <button class="btn" id="editEnv">${ic('pencil', 11)} 编辑环境</button>
       ${env.kind !== 'local' ? `<button class="btn" id="testEnv">${ic('plug-zap', 11)} 测试连接</button>` : ''}
       ${env.kind !== 'local' ? `<button class="btn" id="delEnv" style="color:#f87171">删除环境</button>` : ''}
     </div>`
   refreshIcons()
   loadLangServers(env)
+  // 当前版本已随识别返回，最新版本异步补齐（失败则只显示当前版本）
+  loadAgentLatest(env, det, curDefault).catch(() => {})
 
   const detectBtn = $('#detectBtn')
   detectBtn.addEventListener('click', async () => {
@@ -186,6 +257,7 @@ export function renderEnvDetail(env) {
     try {
       const r = await envApi('detect', { ...envDesc(env), force: true })
       state.detected[env.id] = { list: r.list, at: Date.now() }
+      latestMap.delete(env.id)
       if (!r.error) persistDetect(env.id, r.list)
       if (r.error) {
         state.envConn[env.id] = { ok: false, message: r.error, at: Date.now() }
@@ -224,23 +296,30 @@ export function renderEnvDetail(env) {
 
   const agentList = $('#agentList')
   if (agentList) agentList.addEventListener('click', async (e) => {
-    const btn = e.target.closest('[data-install]')
-    if (!btn) return
-    const agentId = btn.getAttribute('data-install')
+    const installBtn = e.target.closest('[data-install]')
+    const updateBtn = e.target.closest('[data-update]')
+    if (!installBtn && !updateBtn) return
+    const isUpdate = !!updateBtn
+    const btn = installBtn || updateBtn
+    const agentId = btn.getAttribute(isUpdate ? 'data-update' : 'data-install')
     btn.disabled = true
-    btn.textContent = '安装中…'
-    toast('正在安装执行体，可能需要 1–2 分钟…')
-    const r = await envApi('install', { ...envDesc(env), agentId }).catch((err) => ({ ok: false, output: err.message }))
-    if (r && r.ok) toast('安装完成，正在重新识别…')
-    else toast('安装失败：' + String((r && r.output) || '未知错误').slice(-300), 'err', 6000)
+    btn.textContent = isUpdate ? '更新中…' : '安装中…'
+    toast(isUpdate ? '正在更新执行体，可能需要 1–2 分钟…' : '正在安装执行体，可能需要 1–2 分钟…')
+    const r = await envApi(isUpdate ? 'update' : 'install', { ...envDesc(env), agentId }).catch((err) => ({ ok: false, output: err.message }))
+    if (r && r.ok) toast(isUpdate ? '更新完成，正在重新识别…' : '安装完成，正在重新识别…')
+    else toast((isUpdate ? '更新失败：' : '安装失败：') + String((r && r.output) || '未知错误').slice(-300), 'err', 6000)
     try {
       const d = await envApi('detect', { ...envDesc(env), force: true })
       state.detected[env.id] = { list: d.list, at: Date.now() }
       persistDetect(env.id, d.list)
     } catch {}
+    latestMap.delete(env.id)
     renderEnvs()
-    if (state.item && state.item.kind === 'env' && state.item.id === env.id) renderEnvDetail(env)
+    if (state.item && state.item.kind === 'env' && state.item.id === env.id) renderEnvDetail(envById(env.id))
   })
+
+  const editBtn = $('#editEnv')
+  if (editBtn) editBtn.addEventListener('click', () => editEnv(env))
 
   const testBtn = $('#testEnv')
   if (testBtn) testBtn.addEventListener('click', async () => {
@@ -385,6 +464,92 @@ async function addEnv() {
       renderEnvs()
       if (state.item && state.item.kind === 'env' && state.item.id === added.id) renderEnvDetail(added)
       toast(res.ok ? '连接正常：' + res.message : '已添加，但连接失败：' + res.message, res.ok ? 'ok' : 'err', res.ok ? 4000 : 7000)
+    })
+  }
+}
+
+// 编辑已有环境：可改名称、SSH 主机/端口/用户/认证方式/密码、WSL 发行版。
+// SSH 密码留空表示保持原密码不变（避免每次编辑都要重输）。
+async function editEnv(env) {
+  const cfg = { ...(env.config || {}) }
+  // 编辑表单固定是当前环境类型，没有 kind 字段；只看认证方式即可（之前多判断了 v.kind，导致密码框永远隐藏）
+  const isPwd = (v) => v.auth === 'password'
+  let distroOptions = []
+  if (env.kind === 'wsl') {
+    let distros = []
+    try { distros = await envApi('wsl') } catch {}
+    distroOptions = (distros || []).map((d) => {
+      const ver = d.version ? ` · WSL${d.version}` : ''
+      return [d.name, `${d.name}${ver}${d.default ? '（默认）' : ''}`]
+    })
+    if (cfg.distro && !distroOptions.some((o) => o[0] === cfg.distro)) distroOptions.unshift([cfg.distro, cfg.distro])
+  }
+  // 不回填明文密码：只提示是否已有密码。留空 = 保持原密码，输入新值 = 覆盖。
+  let hasPwd = false
+  if (env.kind === 'ssh') {
+    try { hasPwd = !!(await secrets('has', { key: 'zzwork.ssh.' + env.id })) } catch {}
+  }
+  const fields = [
+    { name: 'name', label: '名称', type: 'text', required: true, value: env.name }
+  ]
+  if (env.kind === 'wsl') {
+    fields.push({ name: 'distro', label: 'WSL 发行版', type: 'select', options: distroOptions, value: cfg.distro || '', hint: '来自 wsl --list --verbose' })
+  } else if (env.kind === 'ssh') {
+    fields.push(
+      { name: 'host', label: 'SSH 主机', type: 'text', required: true, value: cfg.host || '', placeholder: '例如 10.0.0.21' },
+      { name: 'port', label: 'SSH 端口', type: 'text', value: cfg.port != null ? String(cfg.port) : '', placeholder: '22' },
+      { name: 'user', label: 'SSH 用户', type: 'text', value: cfg.user || '', placeholder: '例如 dev' },
+      { name: 'auth', label: '认证方式', type: 'select', options: [['key', '密钥 / ssh-agent'], ['password', '密码']], value: cfg.auth === 'password' ? 'password' : 'key' },
+      { name: 'password', label: 'SSH 密码', type: 'password', value: '', placeholder: hasPwd ? '已保存密码；留空不改，输入新密码则覆盖' : '登录密码', hint: '加密保存在本机，不上传', visible: isPwd }
+    )
+  }
+  const r = await openModal({ title: '编辑环境', fields, okText: '保存' })
+  if (!r) return
+  const name = String(r.name || '').trim()
+  if (!name) return toast('请填写名称', 'err')
+
+  if (env.kind === 'wsl') {
+    const distro = String(r.distro || '').trim()
+    if (!distro) return toast('请选择 WSL 发行版', 'err')
+    if (state.envs.some((e) => e.id !== env.id && e.kind === 'wsl' && e.config && e.config.distro === distro)) {
+      return toast(`发行版「${distro}」已添加`, 'err')
+    }
+    cfg.distro = distro
+  } else if (env.kind === 'ssh') {
+    const host = String(r.host || '').trim()
+    if (!host) return toast('请填写 SSH 主机', 'err')
+    const port = String(r.port || '').trim()
+    if (port && !/^\d+$/.test(port)) return toast('SSH 端口应为数字', 'err')
+    cfg.host = host
+    cfg.user = String(r.user || '').trim()
+    if (port) cfg.port = Number(port)
+    else delete cfg.port
+    cfg.auth = r.auth === 'password' ? 'password' : 'key'
+    const password = String(r.password || '')
+    try {
+      if (cfg.auth === 'password') {
+        if (password) await secrets('set', { key: 'zzwork.ssh.' + env.id, value: password })
+      } else {
+        await secrets('delete', { key: 'zzwork.ssh.' + env.id })
+      }
+    } catch (e) { toast('密码保存失败：' + e.message, 'err', 4000) }
+  }
+
+  try {
+    await store('envs.upsert', { env: { id: env.id, name, kind: env.kind, config: cfg } })
+  } catch (e) { toast('保存失败：' + e.message, 'err', 4000); return }
+  latestMap.delete(env.id)
+  await reloadEnvs()
+  renderEnvs()
+  const fresh = envById(env.id)
+  if (state.item && state.item.kind === 'env' && state.item.id === env.id) renderEnvDetail(fresh)
+  toast('环境已更新')
+
+  if (fresh && fresh.kind !== 'local') {
+    testEnv(fresh, true).then((res) => {
+      renderEnvs()
+      if (state.item && state.item.kind === 'env' && state.item.id === fresh.id) renderEnvDetail(envById(fresh.id))
+      toast(res.ok ? '连接正常：' + res.message : '连接失败：' + res.message, res.ok ? 'ok' : 'err', res.ok ? 4000 : 7000)
     })
   }
 }

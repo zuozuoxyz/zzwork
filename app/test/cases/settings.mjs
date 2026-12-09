@@ -98,5 +98,31 @@ export default [
       fs.rmSync(newPath, { recursive: true, force: true })
       await app.store('tasks.delete', { id: task.id })
     }
+  },
+  {
+    name: '工作目录迁移：内部任务（笔记库）不提示、也不会被移动',
+    async run(app, sb) {
+      const workdir = path.join(sb.work, 'mig-out')
+      fs.mkdirSync(workdir, { recursive: true })
+      // 笔记库是内部任务，目录固定在应用数据目录（工作目录之外）
+      const vaultDir = path.join(sb.work, 'vault-notes')
+      fs.mkdirSync(vaultDir, { recursive: true })
+      fs.writeFileSync(path.join(vaultDir, 'note.md'), '# 笔记\n')
+      const vault = await app.store('tasks.create', {
+        dto: { name: '笔记库', type: 'note', scope: 'note', path: vaultDir, meta: { notesVault: true } }
+      })
+      try {
+        const out = await app.store('workdir.outsiders', { workdir })
+        assert.ok(!out.some((x) => x.id === vault.id), '笔记库不应出现在「任务目录不在工作目录下」列表里')
+
+        const r = await app.store('workdir.migrate', { ids: [vault.id], to: workdir })
+        assert.equal(r.moved.length, 0, '内部任务不应被迁移')
+        assert.ok(r.skipped.some((s) => s.name === '笔记库'), '应给出内部任务跳过原因')
+        assert.ok(fs.existsSync(path.join(vaultDir, 'note.md')), '笔记文件不能被移动走')
+      } finally {
+        await app.store('tasks.delete', { id: vault.id })
+        fs.rmSync(vaultDir, { recursive: true, force: true })
+      }
+    }
   }
 ]

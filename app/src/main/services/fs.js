@@ -31,6 +31,43 @@ function assertRemoteInside(target) {
   return rp
 }
 
+// 拖拽复制：把源文件/文件夹复制到任务目录内的目标目录；同名自动追加 (2)、(3)…
+function uniqueCopyDest(dir, src) {
+  const base = path.basename(src)
+  const isDir = fs.statSync(src).isDirectory()
+  const ext = isDir ? '' : path.extname(base)
+  const stem = ext ? base.slice(0, -ext.length) : base
+  let dest = path.join(dir, base)
+  let i = 2
+  while (fs.existsSync(dest)) dest = path.join(dir, `${stem} (${i++})${ext}`)
+  return dest
+}
+
+function copyInto(payload) {
+  const destDir = assertInside(payload && payload.destDir)
+  let st = null
+  try { st = fs.statSync(destDir) } catch {}
+  if (!st || !st.isDirectory()) throw new Error('目标目录不存在')
+  const list = Array.isArray(payload && payload.paths) ? payload.paths : []
+  const result = { copied: 0, failed: [] }
+  for (const raw of list) {
+    try {
+      const src = path.resolve(String(raw || ''))
+      if (!src || !fs.existsSync(src)) throw new Error('源不存在')
+      if (fs.statSync(src).isDirectory() && (destDir === src || destDir.startsWith(src + path.sep))) {
+        throw new Error('不能复制到自身或子目录')
+      }
+      const dest = uniqueCopyDest(destDir, src)
+      if (fs.statSync(src).isDirectory()) fs.cpSync(src, dest, { recursive: true })
+      else fs.copyFileSync(src, dest)
+      result.copied++
+    } catch (e) {
+      result.failed.push({ path: String(raw || ''), error: e.message })
+    }
+  }
+  return result
+}
+
 function readDir(dir) {
   const abs = assertInside(dir)
   const names = fs.readdirSync(abs, { withFileTypes: true })
@@ -133,6 +170,53 @@ async function servePreviewFile(rel) {
   return new Response(fs.readFileSync(abs), { headers })
 }
 
+// ---- 任务目录文件监听：磁盘改动后通知渲染层刷新文件树 / 重读已打开文件 ----
+const WATCH_IGNORE_RE = /(^|[\\/])(\.git|node_modules|\.zzwork)([\\/]|$)/
+const watchers = new Map()
+let watchWinGetter = null
+
+function stopWatch(root) {
+  const key = path.resolve(String(root || ''))
+  const w = watchers.get(key)
+  if (!w) return false
+  if (w.timer) { try { clearTimeout(w.timer) } catch {} }
+  try { w.handle.close() } catch {}
+  watchers.delete(key)
+  return true
+}
+
+function startWatch(payload) {
+  const root = path.resolve(String((payload && payload.root) || ''))
+  if (!root || !fs.existsSync(root)) return { ok: false, error: '目录不存在' }
+  if (watchers.has(root)) return { ok: true, root }
+  const w = { handle: null, timer: null, pending: new Set() }
+  const onEvent = (_evt, filename) => {
+    const rel = String(filename || '')
+    // 忽略点目录/依赖目录：git 自己的索引写入、node_modules 安装噪音不应触发刷新
+    if (rel && WATCH_IGNORE_RE.test(rel)) return
+    if (rel) w.pending.add(rel)
+    if (w.timer) return
+    w.timer = setTimeout(() => {
+      w.timer = null
+      const paths = [...w.pending]
+      w.pending.clear()
+      try {
+        const win = watchWinGetter && watchWinGetter()
+        if (win && !win.isDestroyed()) win.webContents.send('zz:fs:changed', { root, paths })
+      } catch {}
+    }, 200)
+  }
+  try {
+    w.handle = fs.watch(root, { recursive: true }, onEvent)
+  } catch {
+    // 个别平台/文件系统不支持 recursive：退化为只监听根目录
+    try { w.handle = fs.watch(root, onEvent) } catch (e) { return { ok: false, error: e.message } }
+  }
+  w.handle.on('error', () => stopWatch(root))
+  watchers.set(root, w)
+  return { ok: true, root }
+}
+
 function registerProtocol(protocol) {
   protocol.handle('zzwork-file', async (req) => {
     try {
@@ -150,7 +234,11 @@ module.exports = {
   readFileExternal,
   writeBase64File,
   registerProtocol,
-  register(ipcMain) {
+  register(ipcMain, getWin) {
+    watchWinGetter = getWin || null
+    ipcMain.handle('zz:fs:watch', (_e, p) => startWatch(p || {}))
+    ipcMain.handle('zz:fs:unwatch', (_e, p) => stopWatch(p && p.root))
+    ipcMain.handle('zz:fs:copyInto', (_e, p) => copyInto(p || {}))
     ipcMain.handle('zz:fs:readDir', (_e, p) => {
       const r = parseRemotePath(p.path)
       if (r) return remotefs.readDir(r.envId, r.remotePath)

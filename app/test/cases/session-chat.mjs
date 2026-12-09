@@ -267,6 +267,36 @@ export default [
     }
   },
   {
+    name: 'claude 会话已失效时自动丢弃 sid 并重建重试',
+    async run(app) {
+      const name = '失效会话重试任务'
+      const t = await bindTask(app, name, { agent_id: 'claude-code', model_id: '' })
+      try {
+        await selectTask(app, name)
+        await openAiTab(app)
+        const init = await app.invoke('chat', 'init', { taskId: t.id })
+        assert.ok(init && init.session, '应初始化会话')
+        // 预置一个在 CLI 侧已不存在的 sid（模拟换环境/缓存被清后仍带旧会话续接）
+        const sess = await app.store('sessions.get', { id: init.session.id })
+        const sessMeta = typeof sess.meta === 'string' ? JSON.parse(sess.meta || '{}') : (sess.meta || {})
+        await app.store('sessions.update', {
+          id: init.session.id,
+          patch: { meta: JSON.stringify({ ...sessMeta, 'sid:claude-code': 'gone-session-xyz' }) }
+        })
+        await sendChat(app, '[[RESUME_MISSING]] 你好')
+        // 应自动清掉失效 sid、不带 --resume 重建会话并完成本轮（而不是把「找不到会话」当最终结果）
+        await app.waitFor(`[...document.querySelectorAll('.msg.a .abody')].some(b=>b.textContent.includes('CLAUDE-FAKE 收到：') && b.textContent.includes('你好'))`, 20000, '失效会话重试后的回复')
+        const msgs = await messagesOf(app, t.id)
+        assert.ok(!msgs.some((m) => String(m.content || '').includes('No conversation found')), '不应把会话失效错误当成回复落库')
+        const s = await app.store('sessions.get', { id: init.session.id })
+        const meta = typeof s.meta === 'string' ? JSON.parse(s.meta || '{}') : (s.meta || {})
+        assert.equal(meta['sid:claude-code'], 'fake-claude-session', '重建后应记录新的执行体会话 id')
+      } finally {
+        await bindTask(app, name, { agent_id: 'claude-code' })
+      }
+    }
+  },
+  {
     name: 'zcode 执行体多行提示词不被截断（切换执行体带上下文）',
     async run(app) {
       const agents = JSON.parse(await app.store('settings.get', { key: 'agents', dflt: '[]' }))

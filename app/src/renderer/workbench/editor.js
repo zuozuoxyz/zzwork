@@ -532,9 +532,11 @@ async function loadEntry(path, name, virtual, content, external, readOnly) {
   const model = old || monaco.editor.createModel(text, langOf(name), uri)
   const ro = !!(external || readOnly)
   const entry = { model, saved: text, dirty: false, virtual: !!virtual, readOnly: ro }
+  if (!virtual) { try { const st = await fsapi('stat', { path }); entry.mtime = st.mtime; entry.size = st.size } catch {} }
   models.set(path, entry)
   if (!virtual && !ro) {
     model.onDidChangeContent(() => {
+      if (entry.suppress) return
       const dirty = model.getValue() !== entry.saved
       if (dirty === entry.dirty) return
       entry.dirty = dirty
@@ -548,6 +550,45 @@ async function loadEntry(path, name, virtual, content, external, readOnly) {
     })
   }
   return entry
+}
+
+// 从磁盘重新读取一个未修改的已打开文件：内容有变化时静默更新 Monaco 模型与保存基线，
+// 避免切回旧 tab 时仍显示改动前的内容。
+async function refreshEntryFromDisk(path, entry, force = false) {
+  if (!entry || entry.virtual || entry.dirty) return false
+  let st = null
+  try { st = await fsapi('stat', { path }) } catch { return false }
+  if (st.dir) return false
+  if (!force && entry.mtime != null && st.mtime === entry.mtime && st.size === entry.size) return false
+  let text
+  try { text = await fsapi('readFile', { path }) } catch { return false }
+  entry.mtime = st.mtime
+  entry.size = st.size
+  if (text === entry.saved) return false
+  entry.saved = text
+  entry.suppress = true
+  try { entry.model.setValue(text) } finally { entry.suppress = false }
+  entry.dirty = false
+  const tab = state.fileTabs.find((t) => t.path === path)
+  if (tab) tab.dirty = false
+  emit('tabs-changed')
+  return true
+}
+
+// 供文件监听使用：强制重读（同一毫秒内的写入可能 mtime/size 不变）
+export async function reloadTabFromDisk(path) {
+  return refreshEntryFromDisk(path, models.get(path), true)
+}
+
+// 刷新当前打开的文件但不抢焦点：源码视图静默更新 model；预览类（md/json/图片…）重新渲染
+export async function refreshActiveFromDisk() {
+  const path = state.activeFile
+  if (!path) return false
+  const tab = state.fileTabs.find((t) => t.path === path)
+  if (!tab || tab.virtual || tab.dirty) return false
+  if (models.has(path)) return refreshEntryFromDisk(path, models.get(path), true)
+  await activate(path)
+  return true
 }
 
 function persistMemory(taskId) {
@@ -621,6 +662,8 @@ export async function activate(path) {
     emit('tabs-changed')
     return
   }
+  // 切回已打开的文件时先与磁盘对齐：未修改的 tab 直接刷新为最新内容
+  if (!tab.virtual && !entry.dirty) await refreshEntryFromDisk(path, entry)
   state.activeFile = path
   if (editor) {
     hidePreview()
@@ -712,6 +755,7 @@ export async function saveActive() {
     await fsapi('writeFile', { path, content: entry.model.getValue() })
     entry.saved = entry.model.getValue()
     entry.dirty = false
+    try { const st = await fsapi('stat', { path }); entry.mtime = st.mtime; entry.size = st.size } catch {}
     const tab = state.fileTabs.find((t) => t.path === path)
     if (tab) tab.dirty = false
     emit('tabs-changed')

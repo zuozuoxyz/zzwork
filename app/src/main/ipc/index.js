@@ -24,7 +24,7 @@ function registerAll(ipcMain, getWin) {
   store.register(ipcMain)
   secrets.register(ipcMain)
   dialog.register(ipcMain)
-  fsService.register(ipcMain)
+  fsService.register(ipcMain, getWin)
   fsService.registerProtocol(protocol)
   env.register(ipcMain)
   mcp.register(ipcMain)

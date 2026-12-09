@@ -4,6 +4,7 @@ const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
 const { execFile, execFileSync } = require('child_process')
+const { StringDecoder } = require('string_decoder')
 const { getStore } = require('./store')
 const { resolveTaskEnv } = require('../../core/envs')
 const secrets = require('./secrets')
@@ -25,6 +26,19 @@ function clamp(n, lo, hi) {
 function posixQuote(s) {
   return `'${String(s || '').replace(/'/g, `'\\''`)}'`
 }
+
+// 从 Finder/桌面启动时进程可能没有 UTF-8 locale，导致子进程按 C/POSIX 输出（中文被转义或乱码）。
+// 仅在当前没有 UTF-8 locale 时补默认值，不覆盖用户已有配置。
+function utf8Env(base) {
+  const env = { ...(base || {}) }
+  const isUtf8 = (v) => /utf-?8/i.test(String(v || ''))
+  if (!isUtf8(env.LC_ALL) && !isUtf8(env.LC_CTYPE) && !isUtf8(env.LANG)) {
+    env.LANG = process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8'
+    env.LC_CTYPE = env.LANG
+  }
+  return env
+}
+const LOCALE_PREFIX = 'export LANG="${LANG:-C.UTF-8}" LC_CTYPE="${LC_CTYPE:-${LANG:-C.UTF-8}}"; '
 
 // ---------- 输出批量上屏 ----------
 
@@ -120,12 +134,19 @@ async function create({ taskId, cols, rows, paneId }) {
     entry.stream = stream
     entry.cwd = env.unixPath || '/'
     terms.set(id, entry)
-    stream.on('data', (d) => pushData(entry, d.toString('utf8')))
-    stream.on('close', (code) => exitWith(entry, typeof code === 'number' ? code : 0))
+    // 逐块 toString('utf8') 会把跨块的多字节汉字截断成 U+FFFD（中文变乱码）：
+    // 用有状态的 StringDecoder 跨数据块拼接，再上屏。
+    const dec = new StringDecoder('utf8')
+    stream.on('data', (d) => pushData(entry, dec.write(d)))
+    stream.on('close', (code) => {
+      const tail = dec.end()
+      if (tail) pushData(entry, tail)
+      exitWith(entry, typeof code === 'number' ? code : 0)
+    })
     stream.on('error', (e) => exitWith(entry, -1, e.message))
     client.on('error', (e) => exitWith(entry, -1, e.message))
     client.on('close', () => exitWith(entry, 0))
-    stream.write(`cd ${posixQuote(entry.cwd)} && exec "\${SHELL:-/bin/bash}" -l\r`)
+    stream.write(`${LOCALE_PREFIX}cd ${posixQuote(entry.cwd)} && exec "\${SHELL:-/bin/bash}" -l\r`)
     return { id, title: entry.title, kind: env.kind, cwd: entry.cwd }
   }
 
@@ -140,7 +161,7 @@ async function create({ taskId, cols, rows, paneId }) {
     const unixPath = env.unixPath || '/'
     entry.cwd = unixPath
     // 本机 WSL 不支持 --cd（Wsl/E_FILE_NOT_FOUND），统一 sh -lc 里 cd 后 exec 登录 shell
-    entry.pty = pty.spawn('wsl.exe', ['-d', distro, '--', 'sh', '-lc', `cd ${posixQuote(unixPath)} && exec "\${SHELL:-/bin/bash}" -l`], {
+    entry.pty = pty.spawn('wsl.exe', ['-d', distro, '--', 'sh', '-lc', `${LOCALE_PREFIX}cd ${posixQuote(unixPath)} && exec "\${SHELL:-/bin/bash}" -l`], {
       name: 'xterm-256color', cols: c, rows: r, env: process.env
     })
   } else {
@@ -157,7 +178,7 @@ async function create({ taskId, cols, rows, paneId }) {
     }
     entry.cwd = cwd
     const shellArgs = process.platform === 'win32' ? ['-NoLogo'] : []
-    entry.pty = pty.spawn(localShell(), shellArgs, { name: 'xterm-256color', cols: c, rows: r, cwd, env: process.env })
+    entry.pty = pty.spawn(localShell(), shellArgs, { name: 'xterm-256color', cols: c, rows: r, cwd, env: utf8Env(process.env) })
     if (warn) pushData(entry, warn)
   }
 

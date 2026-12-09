@@ -62,6 +62,36 @@ export default [
     }
   },
   {
+    name: '编辑 SSH 环境：可重新配置用户与密码',
+    async run(app) {
+      const e = await envByName(app, '回归SSH')
+      await app.click(`.item[data-env="${e.id}"]`)
+      await app.waitFor(() => !!document.querySelector('#editEnv'), 8000, '出现编辑环境按钮')
+      await app.click('#editEnv')
+      await app.waitFor(() => !!document.querySelector('.zz-modal #f_host'), 5000, '编辑弹窗')
+      assert.equal(await app.call(() => document.querySelector('#f_host').value), '10.0.0.9')
+      assert.equal(await app.call(() => document.querySelector('#f_user').value), 'dev')
+      assert.equal(await app.call(() => document.querySelector('#f_auth').value), 'password')
+      // 密码框必须可见（之前 visible 依赖不存在的 kind 字段，导致永远隐藏）；值留空、提示已保存密码
+      const pwdBox = await app.call(() => {
+        const el = document.querySelector('#f_password')
+        if (!el) return null
+        return { value: el.value, visible: !!el.closest('.mf') && el.closest('.mf').style.display !== 'none', placeholder: el.placeholder }
+      })
+      assert.ok(pwdBox, 'SSH 密码输入框应存在')
+      assert.equal(pwdBox.visible, true, '密码输入框应可见')
+      assert.equal(pwdBox.value, '', '不应回填明文密码')
+      assert.ok(pwdBox.placeholder.includes('已保存密码'), pwdBox.placeholder)
+
+      await app.modalFill({ user: 'dev2', password: 'pw456' })
+      await app.modalOk()
+      await app.waitFor(`document.querySelector('#envsBody').textContent.includes('dev2@10.0.0.9')`, 8000, '列表刷新')
+      const fresh = await envByName(app, '回归SSH')
+      assert.equal(fresh.config.user, 'dev2')
+      assert.equal(await app.invoke('secrets', 'get', { key: 'zzwork.ssh.' + fresh.id }), 'pw456', '新密码应保存')
+    }
+  },
+  {
     name: '执行体探测',
     async run(app) {
       await app.click('.item[data-env="local"]')
@@ -86,6 +116,15 @@ export default [
         return row ? row.textContent : ''
       })
       assert.ok(zcode.includes('已安装'), 'GUI 应用随附的 zcode CLI 应被识别')
+      // 当前版本来自探测；最新版本异步查询（假 npm view 固定 9.9.9）→ 有新版才显示更新按钮
+      await app.waitFor(`!!document.querySelector('#agentList [data-update="claude-code"]')`, 15000, '有新版本时显示更新按钮')
+      const claudeRow = await app.call(() => {
+        const row = [...document.querySelectorAll('#agentList [data-agent-row]')].find((r) => r.getAttribute('data-agent-row') === 'claude-code')
+        return row ? row.textContent : ''
+      })
+      assert.ok(claudeRow.includes('当前 1.2.3'), claudeRow)
+      assert.ok(claudeRow.includes('最新 9.9.9'), claudeRow)
+      assert.equal(await app.exists('#agentList [data-update="zcode"]'), false, 'zcode 无更新按钮')
     }
   },
   {

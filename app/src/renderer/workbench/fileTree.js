@@ -1,8 +1,8 @@
 // 任务目录文件树（VS Code 风格：展开箭头、缩进参考线、类型图标、空白右键菜单）
-import { fsapi, dialog } from '../lib/api.js'
+import { fsapi, dialog, onFsEvent } from '../lib/api.js'
 import { state, activeTask, on } from '../lib/state.js'
 import { esc, ic, refreshIcons, joinPath, dirname, basename } from '../lib/ui.js'
-import { openFile, closeFile } from './editor.js'
+import { openFile, closeFile, refreshActiveFromDisk, reloadTabFromDisk } from './editor.js'
 import { promptText } from '../components/modal.js'
 import { showContextMenu } from '../components/contextMenu.js'
 import { toast } from '../components/toast.js'
@@ -18,6 +18,10 @@ let lastTaskPath = ''
 // 拖拽移动文件/文件夹：{ path, name, dir }
 let dragFile = null
 
+// 仅本机目录可监听（WSL/SSH 路径由远端环境处理，不走本地 watcher）
+const isLocalRoot = (p) => !!p && !/^ssh:\/\//i.test(p) && !/^\\\\wsl/i.test(p)
+  && (/^\//.test(p) || /^[A-Za-z]:[\\/]/.test(p))
+
 const normSlash = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 // child 是否等于 parent 或位于 parent 之下
 function isUnderPath(parent, child) {
@@ -25,13 +29,28 @@ function isUnderPath(parent, child) {
   const c = normSlash(child)
   return !!p && (c === p || c.startsWith(p + '/'))
 }
-// destDir 能否接收当前拖拽项
-function validDrop(destDir) {
+// destDir 能否接收当前拖拽项；copy=true 时允许拖回原目录（生成副本）
+function validDrop(destDir, copy = false) {
   const src = dragFile
   if (!src || !destDir) return false
-  if (normSlash(dirname(src.path)) === normSlash(destDir)) return false // 原地
+  if (!copy && normSlash(dirname(src.path)) === normSlash(destDir)) return false // 原地移动无意义
   if (src.dir && isUnderPath(src.path, destDir)) return false // 不能移入自身/后代
   return true
+}
+
+// 系统拖入：按住 Alt/Ctrl/Cmd 表示复制（与文件管理器习惯一致）
+const isCopyDrag = (e) => !!(e && (e.altKey || e.ctrlKey || e.metaKey))
+const hasExternalFiles = (dt) => !!dt && (Array.from(dt.types || []).includes('Files') || (dt.files && dt.files.length > 0))
+
+// 从系统拖入的文件 → 本机真实路径（Electron 32+ 需经 webUtils）
+function externalPaths(dt) {
+  const out = []
+  for (const f of Array.from((dt && dt.files) || [])) {
+    let p = ''
+    try { p = (window.zzwork && window.zzwork.pathForFile) ? window.zzwork.pathForFile(f) : (f.path || '') } catch {}
+    if (p) out.push(p)
+  }
+  return out
 }
 
 // 移动后修正展开状态（原路径前缀整体替换为新路径）
@@ -63,12 +82,44 @@ async function moveEntry(destDir, container) {
   await renderFileTree(container, container.__ftOpts)
 }
 
+// 任务内的拖拽复制（Alt/Ctrl/Cmd + 拖拽，或拖回原目录）：源保留，目标生成副本
+async function copyEntry(destDir, container) {
+  const src = dragFile
+  dragFile = null
+  if (!src || !destDir) return
+  if (src.dir && isUnderPath(src.path, destDir)) return
+  try {
+    const r = await fsapi('copyInto', { destDir, paths: [src.path] })
+    if (r && r.failed && r.failed.length) throw new Error(r.failed[0].error)
+    toast(`已复制 ${src.name}`)
+  } catch (e) { toast('复制失败：' + (e.message || String(e)), 'err', 4000); return }
+  await renderFileTree(container, container.__ftOpts)
+}
+
+// 从系统（Finder/资源管理器）拖入：复制文件/文件夹到目标目录
+async function importExternal(dt, destDir) {
+  if (!isLocalRoot(destDir)) { toast('远程任务暂不支持从系统拖入文件', 'err', 4000); return }
+  const paths = externalPaths(dt)
+  if (!paths.length) { toast('无法读取拖入文件的路径', 'err', 4000); return }
+  try {
+    const r = await fsapi('copyInto', { destDir, paths })
+    const n = (r && r.copied) || 0
+    if (n) toast(`已复制 ${n} 项到 ${basename(destDir)}`)
+    if (r && r.failed && r.failed.length) toast('部分复制失败：' + r.failed.map((f) => f.error).join('；'), 'err', 5000)
+  } catch (e) { toast('复制失败：' + (e.message || String(e)), 'err', 4000) }
+  // 本机任务由 watcher 自动刷新；这里再主动刷新一次兜底
+  for (const c of document.querySelectorAll('#filesTree, #boardSideFiles')) {
+    if (c.__ftRoot && c.offsetParent) renderFileTree(c, c.__ftOpts).catch(() => {})
+  }
+}
+
 export async function renderFileTree(container, opts = {}) {
   // 记住本次渲染选项，供内部新建/重命名/删除/移动后的重渲染复用（侧栏树不带 opts，回退到 activeTask）
   container.__ftOpts = opts
   const task = opts.task || activeTask()
   const root = opts.root || (task && task.path)
   container.__ftRoot = root || ''
+  if (isLocalRoot(root)) fsapi('watch', { root }).catch(() => {})
   if (!root) {
     lastTaskPath = ''
     container.__builtRoot = ''
@@ -112,12 +163,13 @@ export async function renderFileTree(container, opts = {}) {
       ])
     })
 
-    // 拖到树空白处 = 移到任务根目录
+    // 拖到树空白处 = 移入/复制到任务根目录；也接受从系统拖入的文件
     body.addEventListener('dragover', (e) => {
-      if (!dragFile || e.target.closest('.fr')) return
-      if (!validDrop(root)) return
+      if (e.target.closest('.fr')) return
+      const external = hasExternalFiles(e.dataTransfer)
+      if (!external && !validDrop(root, isCopyDrag(e))) return
       e.preventDefault()
-      try { e.dataTransfer.dropEffect = 'move' } catch {}
+      try { e.dataTransfer.dropEffect = external || isCopyDrag(e) ? 'copy' : 'move' } catch {}
       body.classList.add('drop-root')
     })
     body.addEventListener('dragleave', (e) => {
@@ -125,9 +177,13 @@ export async function renderFileTree(container, opts = {}) {
     })
     body.addEventListener('drop', async (e) => {
       if (e.target.closest('.fr')) return
+      const external = hasExternalFiles(e.dataTransfer)
+      if (!external && !validDrop(root, isCopyDrag(e))) return
       e.preventDefault()
       body.classList.remove('drop-root')
-      await moveEntry(root, container)
+      if (external) await importExternal(e.dataTransfer, root)
+      else if (isCopyDrag(e)) await copyEntry(root, container)
+      else await moveEntry(root, container)
     })
 
     container.__builtRoot = root
@@ -229,6 +285,47 @@ on('changes-updated', () => {
   }, 400)
 })
 
+// 磁盘改动（外部编辑 / 终端 / 执行体写入）后：刷新文件树，并重读受影响的已打开文件。
+// 本机任务由主进程 fs.watch 推送；远程任务靠回合结束的 files-changed 兜底。
+let fsRefreshTimer = null
+let fsReloadAll = false
+const fsChanged = new Set()
+
+function scheduleFsRefresh(paths) {
+  if (paths === null) fsReloadAll = true
+  else for (const p of paths) if (p) fsChanged.add(p)
+  clearTimeout(fsRefreshTimer)
+  fsRefreshTimer = setTimeout(() => {
+    const list = fsReloadAll ? null : [...fsChanged]
+    fsReloadAll = false
+    fsChanged.clear()
+    refreshFileViews(list).catch(() => {})
+  }, 250)
+}
+
+async function refreshFileViews(changed) {
+  // 树结构/新增/删除：整棵重渲染（保留展开与滚动位置）
+  for (const c of document.querySelectorAll('#filesTree, #boardSideFiles')) {
+    if (c.__ftRoot && c.offsetParent) renderFileTree(c, c.__ftOpts).catch(() => {})
+  }
+  // 已打开文件：未修改的 tab 直接与磁盘对齐
+  for (const tab of [...state.fileTabs]) {
+    if (!tab || tab.virtual || tab.dirty) continue
+    if (changed && !changed.some((p) => isUnderPath(p, tab.path) || isUnderPath(tab.path, p))) continue
+    try {
+      if (state.activeFile === tab.path) await refreshActiveFromDisk()
+      else await reloadTabFromDisk(tab.path)
+    } catch {}
+  }
+}
+
+onFsEvent(({ root, paths } = {}) => {
+  const abs = (paths || []).map((p) => joinPath(root, p)).filter(Boolean)
+  scheduleFsRefresh(abs.length ? abs : null)
+})
+// 执行体回合结束 / 存盘等已知改动：无视平台，统一刷新
+on('files-changed', () => scheduleFsRefresh(null))
+
 async function buildTree(body, host, dirPath, depth, after) {
   let list = []
   try { list = await fsapi('readDir', { path: dirPath }) } catch (e) {
@@ -271,19 +368,20 @@ async function buildTree(body, host, dirPath, depth, after) {
     row.draggable = true
     row.addEventListener('dragstart', (e) => {
       dragFile = { path: it.path, name: it.name, dir: !!it.dir }
-      try { e.dataTransfer.effectAllowed = 'move' } catch {}
+      try { e.dataTransfer.effectAllowed = 'copyMove' } catch {}
       try { e.dataTransfer.setData('text/plain', it.path) } catch {}
       row.classList.add('dragging')
     })
     row.addEventListener('dragend', () => { row.classList.remove('dragging'); dragFile = null })
-    // 文件夹作为放置目标：移入该文件夹
+    // 文件夹作为放置目标：移入该文件夹；Alt/Ctrl/Cmd 拖拽或从系统拖入则为复制
     if (it.dir) {
       row.addEventListener('dragover', (e) => {
-        if (!validDrop(it.path)) return
+        const external = hasExternalFiles(e.dataTransfer)
+        if (!external && !validDrop(it.path, isCopyDrag(e))) return
         if (e.relatedTarget && row.contains(e.relatedTarget)) return
         e.preventDefault()
         e.stopPropagation()
-        try { e.dataTransfer.dropEffect = 'move' } catch {}
+        try { e.dataTransfer.dropEffect = external || isCopyDrag(e) ? 'copy' : 'move' } catch {}
         row.classList.add('drop-into')
       })
       row.addEventListener('dragleave', (e) => {
@@ -291,11 +389,14 @@ async function buildTree(body, host, dirPath, depth, after) {
         row.classList.remove('drop-into')
       })
       row.addEventListener('drop', async (e) => {
-        if (!validDrop(it.path)) return
+        const external = hasExternalFiles(e.dataTransfer)
+        if (!external && !validDrop(it.path, isCopyDrag(e))) return
         e.preventDefault()
         e.stopPropagation()
         row.classList.remove('drop-into')
-        await moveEntry(it.path, host)
+        if (external) await importExternal(e.dataTransfer, it.path)
+        else if (isCopyDrag(e)) await copyEntry(it.path, host)
+        else await moveEntry(it.path, host)
       })
     }
 
