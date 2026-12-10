@@ -955,7 +955,7 @@ function tokenBits(meta) {
   return ''
 }
 
-function footHtml(m, streaming) {
+function footHtml(m, streaming, fallbackAgent) {
   const meta = m.meta || {}
   const bits = []
   if (streaming) {
@@ -963,7 +963,7 @@ function footHtml(m, streaming) {
   } else if (meta.durationMs) bits.push('工作耗时 ' + fmtDur(meta.durationMs))
   const tok = tokenBits(meta)
   if (tok) bits.push(tok)
-  const agent = meta.agentName || (info && info.agentName) || ''
+  const agent = meta.agentName || fallbackAgent || ''
   const model = meta.modelName || ''
   if (agent) bits.push(model && model !== agent ? agent + ' · ' + model : agent)
   return bits.map(esc).join(' · ')
@@ -1010,7 +1010,8 @@ function askCardHtml(m) {
   </div></div>`
 }
 
-function messageHtml(m) {
+// 供看板卡片对话复用：opts.agentName 控制底部执行体回退（看板不沿用项目对话当前选中的执行体）
+export function messageHtml(m, opts = {}) {
   const kind = m.kind || 'text'
   if (kind === 'context') {
     const meta = m.meta || {}
@@ -1085,7 +1086,10 @@ function messageHtml(m) {
   }
   const streaming = !!m.stream
   const plan = m.plan || (m.meta && m.meta.plan) || []
-  const foot = footHtml(m, streaming)
+  const fallbackAgent = Object.prototype.hasOwnProperty.call(opts, 'agentName')
+    ? opts.agentName
+    : ((info && info.agentName) || '')
+  const foot = footHtml(m, streaming, fallbackAgent)
   const t = msgTime(m.created_at)
   const footBits = []
   if (t) footBits.push(esc(t))

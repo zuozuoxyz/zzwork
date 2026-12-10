@@ -166,20 +166,32 @@ export default [
       await ensureAI(app)
       try {
         await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
-        // [[SLOW]] 让假 claude 延迟收尾，给测试留出「进行中可停止」的窗口
-        const card = await app.invoke('board', 'create', { title: '可停止任务', content: '[[SLOW]]这是一个可以手动停止的慢任务' })
+        // [[STALL]] 让假 claude 永不收尾，保证「进行中」窗口稳定
+        const card = await app.invoke('board', 'create', { title: '可停止任务', content: '[[STALL]]这是一个可以手动停止的慢任务' })
         const started = await app.invoke('board', 'start', { id: card.id })
         assert.ok(started.runId, '应启动一个运行')
         await app.waitFor(`(async () => {
           const r = await window.zzwork.invoke('store', 'runs.get', { id: ${JSON.stringify(started.runId)} })
           return !!(r && r.status === 'running')
         })()`, 8000, '运行进入 running')
-        const res = await app.invoke('board', 'stop', { id: card.id })
-        assert.ok(res && res.ok, '停止应成功')
+        // 打开卡片对话：运行中应显示停止按钮（回归：曾因 .stopbtn 默认 display:none 而消失）
+        await app.click('.abi[data-view="board"]')
+        await app.waitFor(() => !!document.querySelector('.boardcols'), 8000, '看板网格')
+        await app.waitFor(`[...document.querySelectorAll('.bcard')].some(e=>e.textContent.includes('可停止任务'))`, 8000, '卡片出现')
+        await app.call(() => {
+          const c = [...document.querySelectorAll('.bcard')].find((e) => e.textContent.includes('可停止任务'))
+          if (c) c.click()
+          return true
+        })
+        await app.waitFor(`(() => { const b = document.querySelector('#cardChat [data-act="stop"]'); return !!b && getComputedStyle(b).display !== 'none' })()`, 8000, '运行中应显示停止按钮')
+        await app.click('#cardChat [data-act="stop"]')
+        await app.waitFor(`(async () => {
+          const l = await window.zzwork.invoke('board', 'list')
+          const c = l.find((x) => x.id === ${JSON.stringify(card.id)})
+          return !!(c && c.status === 'review')
+        })()`, 10000, '停止后卡片应转入待审核')
         const run = await app.store('runs.get', { id: started.runId })
         assert.notEqual(run.status, 'running', '停止后运行不应仍在进行')
-        const c = (await boardList(app)).find((x) => x.id === card.id)
-        assert.equal(c.status, 'review', '停止后卡片应转入待审核')
       } finally {
         await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
       }
@@ -496,8 +508,10 @@ export default [
           return true
         })
         // 弹窗内出现思考块（实时/快照），并流式显示作答内容（假 claude 先吐 thinking 再作答）
-        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bthink .bthink-t')].some(e=>e.textContent.includes('CLAUDE-THINK'))`, 15000, '思考过程显示')
-        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bmsg.a .md')].some(e=>e.textContent.includes('需要先思考'))`, 15000, '作答内容实时显示')
+        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .workbox .thinktext')].some(e=>e.textContent.includes('CLAUDE-THINK'))`, 15000, '思考过程显示')
+        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .msg.a .abody.md')].some(e=>e.textContent.includes('需要先思考'))`, 15000, '作答内容实时显示')
+        // 看板短任务不再出现「任务简介」等辅助卡片
+        assert.equal(await app.exists('#bcMsgs .auxcard'), false, '看板对话不应出现辅助卡片')
       } finally {
         await app.call(() => { document.querySelectorAll('.zz-modal-mask').forEach((x) => x.remove()); return true })
         await app.invoke('board', 'saveConfig', { model_id: ctx.modelId, agent_id: AGENT, skillExclude: [], mcpExclude: [] })
@@ -530,7 +544,7 @@ export default [
         }, '进行中卡片')
 
         // 关键断言：弹窗应立即显示已生成的作答内容（快照预载），且无加载错误
-        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .bmsg.a .md')].some((e) => e.textContent.includes('第一段'))`, 8000, '应显示已流式生成的作答')
+        await app.waitFor(`[...document.querySelectorAll('#bcMsgs .msg.a .abody.md')].some((e) => e.textContent.includes('第一段'))`, 8000, '应显示已流式生成的作答')
         const err = await app.call(() => { const e = document.querySelector('#bcMsgs .err'); return e ? e.textContent : '' })
         assert.equal(err, '', '打开进行中卡片不应出现加载错误：' + err)
       } finally {

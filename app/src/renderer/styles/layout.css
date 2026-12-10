@@ -447,7 +447,11 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 #zzv .cardchat-h { display: flex; align-items: center; gap: 8px; margin-bottom: 2px }
 #zzv .cardchat-t { font-size: 13px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 #zzv .cardchat-h .sp { flex: 1 }
-#zzv #pane-card .bchat { max-height: none; flex: 1; min-height: 0; margin: 8px 0 }
+#zzv #pane-card .bchat { max-height: none; flex: 1; min-height: 0; margin: 0; padding: 18px 18px 12px;
+  border: 0; border-radius: 0; background: transparent; gap: 0 }
+/* 卡片对话复用项目 AI 对话的 .inner 版式（内容居中、760px、节点间距 16px） */
+#zzv #pane-card .bchat > .inner { width: 100%; gap: 16px }
+#zzv #pane-card .bcomp { border-top: 1px solid var(--bd); padding: 9px 0 0; margin-top: 6px }
 #zzv .cardbrief { font-size: 13px; line-height: 1.65; color: var(--fg) }
 #zzv .cardbrief-l { font-size: 11px; color: var(--faint); margin-bottom: 4px }
 #zzv .cardbrief :is(p,h1,h2,h3,ul,ol,pre) { margin: 6px 0 }

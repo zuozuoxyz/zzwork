@@ -2005,6 +2005,8 @@ async function autoSyncTaskInfo(taskId) {
   const S = getStore()
   const task = S.getTask(taskId)
   if (!task) return
+  // 看板短任务不需要自动同步任务简介/关键信息
+  if ((task.scope || 'long') === 'board') return
   // 关键信息：执行体可能在回合中改写了 .zzwork/keyinfo.md
   try {
     const content = await readKeyInfo(task)
@@ -2055,6 +2057,8 @@ async function doRefreshBrief(taskId) {
   const S = getStore()
   const task = S.getTask(taskId)
   if (!task) return { ok: false, error: '任务不存在' }
+  // 看板是短期卡片任务，不需要「任务简介」：避免生成多余的辅助卡片与模型调用
+  if ((task.scope || 'long') === 'board') return { ok: false, error: '看板短任务不生成任务简介' }
   const isCode = task.type === 'code'
   const sessions = S.listSessions(taskId).filter((s) => s.kind !== 'ask')
   const summaries = sessions.filter((s) => s.summary).map((s) => `- ${s.title}${s.kind === 'subagent' ? '（子代理）' : ''}: ${s.summary}`)

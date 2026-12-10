@@ -5,7 +5,8 @@ import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 import { reloadBoard } from '../lib/data.js'
 import { renderMarkdown, openImageZoom, bindMarkdownClicks } from '../components/markdown.js'
 import { markTaskRead } from '../lib/unread.js'
-import { buildImageAttachment, imagesFromPaste, ATTACH_MAX } from '../workbench/chat.js'
+import { buildImageAttachment, imagesFromPaste, ATTACH_MAX, messageHtml } from '../workbench/chat.js'
+import { openDiffTab } from '../workbench/editor.js'
 import { toast } from '../components/toast.js'
 
 const boardInvoke = (m, p) => invoke('board', m, p || {})
@@ -402,103 +403,10 @@ function cardMeta(m) {
   if (typeof m === 'object') return m
   try { return JSON.parse(m) } catch { return {} }
 }
-// 一条助手消息的有序片段：思考 / 工具 / 正文
-function cardPartsOf(m) {
-  const src = m.parts || (m.meta && m.meta.parts)
-  if (Array.isArray(src) && src.length) return src
-  return m.content ? [{ t: 'text', text: m.content }] : []
-}
-function cardToolHtml(p) {
-  const running = (p.status || 'running') === 'running'
-  const done = p.status === 'done' || p.status === 'completed'
-  const ico = running ? '<span class="tspin"></span>' : ic(done ? 'check' : 'wrench', 12)
-  return `<div class="btool ${running ? 'running' : 'done'}"><span class="btool-ic">${ico}</span><span class="btool-n">${esc(p.name || '步骤')}</span>${p.detail ? `<span class="btool-d">${esc(p.detail)}</span>` : ''}</div>`
-}
-// 思考 + 工具合并为一个可折叠工作框（默认折叠，与任务里的 AI 对话一致）
-function cardWorkboxHtml(group, streaming) {
-  const last = group[group.length - 1]
-  const running = streaming && group.some((p) => (p.t === 'think' && !p.done) || (p.t === 'tool' && (p.status || 'running') === 'running'))
-  const hasThink = group.some((p) => p.t === 'think')
-  const head = running ? (last.t === 'think' ? '正在思考…' : '正在执行…') : (hasThink ? '思考过程' : '执行过程')
-  const icon = running ? '<span class="tspin"></span>' : ic('check-check', 12)
-  const rows = group.map((p) => p.t === 'think'
-    ? `<div class="bthink-t">${esc(p.text || '')}</div>`
-    : cardToolHtml(p)).join('')
-  return `<details class="bthink"><summary class="bthink-h">${icon}<span class="bthink-label">${esc(head)}</span><span class="wbchev">${ic('chevron-right', 12)}</span></summary><div class="bthink-body">${rows}</div></details>`
-}
-function cardPartsHtml(parts, streaming) {
-  const out = []
-  let i = 0
-  while (i < parts.length) {
-    const p = parts[i]
-    if (p.t === 'think' || p.t === 'tool') {
-      const group = []
-      while (i < parts.length && (parts[i].t === 'think' || parts[i].t === 'tool')) { group.push(parts[i]); i++ }
-      out.push(cardWorkboxHtml(group, streaming && i === parts.length))
-    } else if (p.t === 'text') {
-      const buf = []
-      while (i < parts.length && parts[i].t === 'text') { buf.push(parts[i].text || ''); i++ }
-      const cursor = streaming && i === parts.length ? '<span class="cursor"></span>' : ''
-      out.push(`<div class="md">${renderMarkdown(buf.join(''))}${cursor}</div>`)
-    } else i++
-  }
-  return out.join('')
-}
-// 文件改动卡片：与任务里的 AI 对话保持一致（可展开的文件 diff）
-const CARD_DIFF_LIMIT = 8000
-function cardDiffPre(text) {
-  return String(text || '').replace(/\n$/, '').split(/\r?\n/).map((line) => {
-    let cls = 'dl'
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) cls += ' meta'
-    else if (line.startsWith('@@')) cls += ' hunk'
-    else if (line.startsWith('+')) cls += ' in'
-    else if (line.startsWith('-')) cls += ' out'
-    return `<span class="${cls}">${esc(line) || ' '}</span>`
-  }).join('')
-}
-function cardDiffFileHtml(f) {
-  const file = f || {}
-  const st = file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'
-  const cls = file.status === 'added' ? 'add' : file.status === 'deleted' ? 'del' : 'mod'
-  let body = ''
-  if (file.binary) body = `<div class="dtag">二进制文件</div>`
-  else if (file.patch) {
-    const full = String(file.patch)
-    const shown = full.length > CARD_DIFF_LIMIT ? full.slice(0, CARD_DIFF_LIMIT) + '\n…（已截断）' : full
-    body = `<pre>${cardDiffPre(shown)}</pre>`
-  }
-  return `<details class="drow"><summary><span class="dst ${cls}">${st}</span>
-    <span class="dp">${esc(file.path || '')}</span>
-    <span class="dn"><span class="plus">+${Number(file.adds) || 0}</span><span class="minus">−${Number(file.dels) || 0}</span></span></summary>${body}</details>`
-}
-function cardDiffHtml(m) {
-  const meta = m.meta || {}
-  const files = Array.isArray(meta.files) ? meta.files : []
-  const rows = files.map(cardDiffFileHtml).join('')
-  const note = meta.note ? `<span class="dnote">${esc(meta.note)}</span>` : ''
-  const adds = files.reduce((n, f) => n + (Number(f.adds) || 0), 0)
-  const dels = files.reduce((n, f) => n + (Number(f.dels) || 0), 0)
-  const open = files.length > 5 ? '' : ' open'
-  return `<details class="diffbox"${open} data-mid="${esc(m.id)}"><summary class="dhead">
-    <span class="dbchev">${ic('chevron-right', 12)}</span>${ic('git-compare', 13)}
-    <span class="dtitle">${esc(m.content || '本次修改')}</span>
-    <span class="dfiles">${files.length} 个文件</span>
-    <span class="dstat"><span class="plus">+${adds}</span><span class="minus">−${dels}</span></span>
-    ${note}</summary>
-    <div class="dbody">${rows}</div></details>`
-}
+// 消息渲染复用项目 AI 对话的 messageHtml：工作框、工具分组、diff 卡片、辅助卡片、
+// 时间/耗时/token/执行体脚注、用户气泡等展示与交互保持一致。
 function cardMsgHtml(m) {
-  if (m.kind === 'diff') return `<div class="carddiff">${cardDiffHtml(m)}</div>`
-  if (m.role === 'user') {
-    const atts = (m.meta && Array.isArray(m.meta.attachments)) ? m.meta.attachments : []
-    const imgs = atts.filter((a) => a && (a.thumb || a.dataUrl))
-      .map((a) => `<img class="uimg" src="${esc(a.thumb || a.dataUrl)}"${a.path ? ` data-path="${esc(a.path)}"` : ''} alt="${esc(a.name || '图片')}" title="点击放大">`).join('')
-    const textHtml = m.content ? `<span>${esc(m.content)}</span>` : ''
-    return `<div class="bmsg u">${textHtml}${imgs ? `<div class="ubatt">${imgs}</div>` : ''}</div>`
-  }
-  if (m.kind === 'error') return `<div class="err">${esc(m.content || '')}</div>`
-  if (m.pending) return `<div class="bmsg a"><div class="bpend"><span class="tspin"></span><span>思考中…</span></div></div>`
-  return `<div class="bmsg a">${cardPartsHtml(cardPartsOf(m), !!m.stream)}</div>`
+  return messageHtml(m, { agentName: '' })
 }
 
 function chatHtml(card) {
@@ -508,14 +416,15 @@ function chatHtml(card) {
       <span class="bsub" id="bcStatus">进行中</span>
       <span class="sp"></span>
       <button class="btn sm" data-cardedit title="编辑名称与详情">${ic('pencil', 12)}<span>编辑</span></button>
-      <button class="btn sm" data-act="stop" style="display:none">停止</button>
     </div>
     <div class="bchat" id="bcMsgs"><div class="hint">加载中…</div></div>
-    <div class="bchat-in" id="bcInWrap">
+    <div class="comp bcomp" id="bcInWrap">
+      <div class="qstrip" id="bcQueue"></div>
       <div class="attstrip" id="bcAttach"></div>
-      <textarea class="bta" id="bcInput" rows="2" placeholder="继续追问…（Enter 发送，Shift+Enter 换行，可粘贴图片）"></textarea>
-      <div class="bchat-act">
-        <button class="btn pri" data-act="send">发送</button>
+      <div class="cwrap">
+        <textarea class="inp" id="bcInput" rows="1" placeholder="继续发送…（Enter 发送，Shift+Enter 换行，可粘贴图片）" spellcheck="false"></textarea>
+        <button class="stopbtn" data-act="stop" style="display:none">停止</button>
+        <button class="send" data-act="send">发送</button>
       </div>
     </div>`
 }
@@ -535,7 +444,21 @@ export function mountCardChat(hostEl, card, preset) {
   const input = hostEl.querySelector('#bcInput')
   const editBtn = hostEl.querySelector('[data-cardedit]')
   const attStrip = hostEl.querySelector('#bcAttach')
+  const queueEl = hostEl.querySelector('#bcQueue')
   let pendingAtt = []
+  // 运行中排队待发送的消息（与项目 AI 对话一致；支持注入时直接写回执行体）
+  let queue = []
+  let currentRunId = ''
+  const renderQueue = () => {
+    if (!queueEl) return
+    queueEl.classList.toggle('on', queue.length > 0)
+    queueEl.innerHTML = queue.map((it, i) => {
+      const imgs = it.atts && it.atts.length ? `<span class="qimg">${ic('image', 12)} ${it.atts.length}</span>` : ''
+      const label = it.text ? esc(it.text.replace(/\s+/g, ' ').slice(0, 200)) : '（图片）'
+      return `<div class="qrow"><span class="qhb">${i + 1}</span><span class="qt" title="${esc(it.text || '')}">${label}</span>${imgs}<button class="qx" data-bqrm="${esc(it.id)}" title="取消此条">×</button></div>`
+    }).join('')
+    refreshIcons()
+  }
   const renderAtt = () => {
     if (!attStrip) return
     attStrip.classList.toggle('on', pendingAtt.length > 0)
@@ -567,7 +490,8 @@ export function mountCardChat(hostEl, card, preset) {
   let rafFrame = 0
   let status = card.status || 'todo'
 
-  const syncRunning = () => { if (stopBtn) stopBtn.style.display = running ? '' : 'none' }
+  // .stopbtn 默认 display:none，运行中需显式设为 inline-block（与项目 AI 对话一致）
+  const syncRunning = () => { if (stopBtn) stopBtn.style.display = running ? 'inline-block' : 'none' }
   const setStatus = (s) => {
     status = s
     statusEl.textContent = LABEL[s] || s
@@ -603,8 +527,10 @@ export function mountCardChat(hostEl, card, preset) {
       refreshIcons()
       return
     }
-    box.innerHTML = msgs.map(cardMsgHtml).join('')
-    box.scrollTop = box.scrollHeight
+    // 与项目 AI 对话一致：内容居中 760px、节点间距 16px；用户上翻阅读时不强制拉回底部
+    const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80
+    box.innerHTML = `<div class="inner">${msgs.map(cardMsgHtml).join('')}</div>`
+    if (stick) box.scrollTop = box.scrollHeight
     refreshIcons()
   }
   // 流式事件按帧合并，避免每个增量都整表重排
@@ -660,6 +586,7 @@ export function mountCardChat(hostEl, card, preset) {
     if (!ev || ev.taskId !== card.id) return
     if (ev.sessionId && sessionId && ev.sessionId !== sessionId) return
     if (ev.sessionId && !sessionId) sessionId = ev.sessionId
+    if (ev.runId) currentRunId = ev.runId
     const type = ev.type
     if (type === 'user') {
       msgs.push({ role: 'user', content: ev.text, meta: { attachments: ev.attachments || [] } })
@@ -684,15 +611,26 @@ export function mountCardChat(hostEl, card, preset) {
     }
     if (type === 'done') {
       running = false
+      currentRunId = ''
       syncRunning()
       const last = msgs[msgs.length - 1]
       if (last && last.stream && last.pending && !(last.parts && last.parts.length) && !last.content) msgs.pop()
       else if (last && last.stream) { last.stream = false; last.pending = false }
       if (ev.error) msgs.push({ role: 'assistant', kind: 'error', content: '出错：' + ev.error })
       render()
-      refreshStatus()
       // 正看着这张卡片对话且窗口可见：本轮回复即时算作已读
       if (state.pane === 'card' && state.cardActive === card.id && document.visibilityState !== 'hidden') markTaskRead(card.id)
+      // 等卡片状态刷新后再发排队消息，避免旧状态（doing）覆盖新一轮状态
+      refreshStatus().then(() => {
+        if (!box.isConnected) return
+        if (queue.length && status !== 'done') {
+          const next = queue.shift()
+          renderQueue()
+          setTimeout(() => {
+            sendPayload(next.text, next.atts).catch((e) => toast('排队消息发送失败：' + e.message, 'err'))
+          }, 0)
+        }
+      })
       return
     }
   }
@@ -701,10 +639,14 @@ export function mountCardChat(hostEl, card, preset) {
     try {
       const info = await chatApi('init', { taskId: card.id, sessionId })
       sessionId = (info && info.session && info.session.id) || sessionId
-      msgs = (info && info.messages || []).map((m) => ({ ...m, meta: cardMeta(m.meta) }))
+      msgs = (info && info.messages || [])
+        .map((m) => ({ ...m, meta: cardMeta(m.meta) }))
+        // 看板短任务不展示辅助卡片（任务简介/会话摘要/功能网络等），对话里只保留正文与改动
+        .filter((m) => m.kind !== 'aux')
       const live = info && info.live
       if (live && live.runId) {
         running = true
+        currentRunId = live.runId
         const parts = (Array.isArray(live.parts) ? live.parts : []).map((p) => ({ ...p }))
         msgs.push({ role: 'assistant', content: live.content || '', parts, stream: true, pending: !parts.length, meta: {} })
       } else {
@@ -732,14 +674,8 @@ export function mountCardChat(hostEl, card, preset) {
     }
   }
 
-  const send = async () => {
-    if (status === 'done') return
-    const text = input.value.trim()
-    const atts = pendingAtt.map(({ name, mime, dataUrl, thumb, size }) => ({ name, mime, dataUrl, thumb, size }))
-    if ((!text && !atts.length) || running || sendBtn.disabled) return
-    input.value = ''
-    pendingAtt = []
-    renderAtt()
+  // 启动一轮新回合（非运行中）
+  const sendPayload = async (text, atts) => {
     running = true
     syncRunning()
     try {
@@ -750,8 +686,39 @@ export function mountCardChat(hostEl, card, preset) {
     } catch (e) {
       running = false
       syncRunning()
+      throw e
+    }
+  }
+  const takeAtts = () => pendingAtt.map(({ name, mime, dataUrl, thumb, size }) => ({ name, mime, dataUrl, thumb, size }))
+  const clearComposer = () => {
+    input.value = ''
+    pendingAtt = []
+    renderAtt()
+    autosize()
+  }
+  const send = async () => {
+    if (status === 'done') return
+    const text = input.value.trim()
+    const atts = takeAtts()
+    if ((!text && !atts.length) || sendBtn.disabled) return
+    clearComposer()
+    if (running) {
+      // 与项目 AI 对话一致：运行中优先写回当前执行体（steering）；不支持时排队，本轮结束后自动发送
+      if (currentRunId) {
+        try {
+          const r = await chatApi('inject', { runId: currentRunId, text, attachments: atts })
+          if (r && r.injected) return
+        } catch {}
+      }
+      queue.push({ id: 'q-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), text, atts })
+      renderQueue()
+      return
+    }
+    try {
+      await sendPayload(text, atts)
+    } catch (e) {
       if (atts.length) { pendingAtt = atts.map((a) => ({ ...a, id: 'att-' + Math.random().toString(36).slice(2) })); renderAtt() }
-      if (text && !input.value.trim()) input.value = text
+      if (text && !input.value.trim()) { input.value = text; autosize() }
       toast('发送失败：' + e.message, 'err')
     }
   }
@@ -768,6 +735,17 @@ export function mountCardChat(hostEl, card, preset) {
 
   box.addEventListener('click', (e) => {
     if (e.target.closest('[data-act="startRun"]')) { startRun(); return }
+    // 与项目 AI 对话一致：diff 卡片可「在标签页打开完整 diff」/「全部」
+    const diffBtn = e.target.closest && e.target.closest('[data-open-diff]')
+    if (diffBtn) {
+      const mid = diffBtn.closest('details[data-mid]')?.getAttribute('data-mid')
+      const msg = msgs.find((x) => x.id === mid)
+      const files = (msg && msg.meta && Array.isArray(msg.meta.files)) ? msg.meta.files : []
+      const which = diffBtn.getAttribute('data-open-diff')
+      const list = which === 'all' ? files : (files[Number(which)] ? [files[Number(which)]] : [])
+      if (list.length) openDiffTab(list.map((f) => ({ ...f })), '本次修改')
+      return
+    }
     const img = e.target.closest && e.target.closest('img.uimg')
     if (img) {
       const p = img.getAttribute('data-path')
@@ -778,6 +756,14 @@ export function mountCardChat(hostEl, card, preset) {
   })
   sendBtn.addEventListener('click', send)
   stopBtn.addEventListener('click', stopRun)
+  // 输入框随内容自动增高（与项目 AI 对话一致）
+  const autosize = () => {
+    if (!input) return
+    input.style.height = 'auto'
+    input.style.height = Math.min(180, input.scrollHeight) + 'px'
+  }
+  input.addEventListener('input', autosize)
+  autosize()
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() } })
   input.addEventListener('paste', (e) => {
     const files = imagesFromPaste(e)
@@ -790,6 +776,12 @@ export function mountCardChat(hostEl, card, preset) {
     if (!btn) return
     pendingAtt = pendingAtt.filter((a) => a.id !== btn.getAttribute('data-rm'))
     renderAtt()
+  })
+  if (queueEl) queueEl.addEventListener('click', (e) => {
+    const btn = e.target.closest && e.target.closest('[data-bqrm]')
+    if (!btn) return
+    queue = queue.filter((it) => it.id !== btn.getAttribute('data-bqrm'))
+    renderQueue()
   })
   if (editBtn) editBtn.addEventListener('click', () => editCard(card).catch((err) => toast(err.message, 'err')))
 
