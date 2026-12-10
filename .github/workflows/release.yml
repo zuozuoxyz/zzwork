@@ -45,8 +45,9 @@ jobs:
     # windows 先创建 Release；mac 与 linux 各自上传自己的产物，避免互相阻塞
     needs: windows
     # 固定 arm64 镜像：macos-latest 的解析结果和可用容量会变，曾出现
-    # “The job was not acquired by Runner of type hosted” 的排队失败。
-    runs-on: macos-14
+    # 不要固定 macos-14：当前仓库的托管配置不支持 'macos-14-arm64'（job 1 秒失败）。
+    # macos-latest 是此前 v0.7.0 验证可用的配置；产物仍按 --arm64 打包。
+    runs-on: macos-latest
     timeout-minutes: 60
     defaults:
       run:
@@ -64,7 +65,8 @@ jobs:
         run: npm ci
 
       - name: Rebuild native modules for Electron
-        run: npx electron-builder install-app-deps
+        # macos-latest 可能是 x64 镜像：按 arm64 交叉重建原生模块（better-sqlite3/node-pty）
+        run: npx electron-builder install-app-deps --arch arm64
 
       - name: Build renderer/main bundles
         run: npx electron-vite build
