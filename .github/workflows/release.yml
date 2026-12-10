@@ -38,6 +38,8 @@ jobs:
         run: npx electron-builder --win --x64 --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 允许补传/重跑到已发布超过 2 小时的 Release（electron-builder 默认会跳过）
+          EP_GH_IGNORE_TIME: "true"
 
   macos:
     # windows 先创建 Release；mac 与 linux 各自上传自己的产物，避免互相阻塞
@@ -71,6 +73,7 @@ jobs:
         run: npx electron-builder --mac --arm64 --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EP_GH_IGNORE_TIME: "true"
 
   linux:
     # 只依赖 windows（Release 已创建）；mac 的 runner 排队失败不应连带跳过 Linux
@@ -102,3 +105,4 @@ jobs:
         run: npx electron-builder --linux --x64 --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EP_GH_IGNORE_TIME: "true"
