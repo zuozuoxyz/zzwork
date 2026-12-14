@@ -7,11 +7,15 @@ import { renderFileTree } from '../workbench/fileTree.js'
 import { messageHtml } from '../workbench/chat.js'
 import { openDiffTab } from '../workbench/editor.js'
 import { highlightIn, enhanceMarkdown, bindMarkdownClicks } from '../components/markdown.js'
+import { promptText } from '../components/modal.js'
+import { showContextMenu } from '../components/contextMenu.js'
+import { toast } from '../components/toast.js'
 import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 
 let mountedTaskId = ''
 let currentTask = null
 let initialized = false
+let chipClickTimer = null
 // orchTaskId -> { turns: [{ uid, runId, assistantMid, live, order, nodes }], currentRunId }
 const flows = new Map()
 const FLOW_KEY = 'zzwork:orchflow:'
@@ -639,18 +643,54 @@ async function refreshSessions() {
   }
   host.innerHTML = list.map((t) => {
     const name = sessionLabel(t.name)
-    return `<div class="orschip${t.id === mountedTaskId ? ' on' : ''}" data-tid="${esc(t.id)}" title="${esc(name)}">
+    return `<div class="orschip${t.id === mountedTaskId ? ' on' : ''}" data-tid="${esc(t.id)}" title="${esc(name)} · 双击重命名">
       <span>${esc(name)}</span><span style="float:right;color:var(--faint);font-size:10px">${esc(timeLabel(t))}</span>
     </div>`
   }).join('')
   host.querySelectorAll('[data-tid]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      const tid = el.getAttribute('data-tid')
-      if (!tid || tid === mountedTaskId) return
-      emit('select-task', tid)
+    const tid = el.getAttribute('data-tid')
+    const task = list.find((t) => t.id === tid)
+    // 延迟选中，给双击重命名留出判定窗口；否则第一下点击会重渲染侧栏，双击事件落空
+    el.addEventListener('click', () => {
+      if (!tid) return
+      if (chipClickTimer) clearTimeout(chipClickTimer)
+      chipClickTimer = setTimeout(() => {
+        chipClickTimer = null
+        if (tid !== mountedTaskId) emit('select-task', tid)
+      }, 240)
+    })
+    el.addEventListener('dblclick', (e) => {
+      if (chipClickTimer) { clearTimeout(chipClickTimer); chipClickTimer = null }
+      e.preventDefault()
+      renameSession(task).catch(() => {})
+    })
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      showContextMenu(e.clientX, e.clientY, [
+        { label: '重命名…', icon: 'pencil-line', action: () => renameSession(task).catch(() => {}) }
+      ])
     })
   })
   refreshIcons()
+}
+
+// 会话名保存在隐藏任务上；重命名后刷新侧栏即可，不影响会话上下文
+async function renameSession(task) {
+  if (!task) return
+  const cur = sessionLabel(task.name)
+  const name = await promptText('重命名对话', '会话名称', cur)
+  const next = String(name || '').trim()
+  if (!next || next === cur) return
+  try {
+    await store('tasks.update', { id: task.id, patch: { name: next } })
+    await reloadTasks()
+    if (currentTask && currentTask.id === task.id) currentTask = { ...currentTask, name: next }
+    await refreshSessions()
+    toast('会话已重命名')
+  } catch (e) {
+    toast('重命名失败：' + ((e && e.message) || e), 'err', 4000)
+  }
 }
 
 async function newSession() {

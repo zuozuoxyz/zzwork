@@ -1589,6 +1589,20 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   if ((task.scope || '') === 'orchestrator') {
     try { extraParts.push(require('./orchestrator').prompt()) } catch {}
   }
+  // 本机 claude-code 可用内置浏览器（zzwork-browser MCP）：给模型明确的使用规范
+  if (agent.id === 'claude-code' && env && env.kind === 'local') {
+    try {
+      if (require('./browser').mcpConfig(task)) {
+        extraParts.push([
+          '【内置浏览器】你可以用 zzwork-browser 工具直接操作一个对用户可见的浏览器窗口，帮用户查网页、填写网页表单或编辑在线文档。',
+          '工作方式：先 browser_open 打开网址；需要操作时先 browser_snapshot 读取页面，使用返回的元素 ref 执行 browser_click / browser_type；页面变化后重新 snapshot；需要确认布局或结果时 browser_screenshot。',
+          '浏览器支持多标签页：browser_tabs 列出、browser_new_tab 新建、browser_switch_tab 切换、browser_close_tab 关闭；browser_open 传 newTab=true 可保留当前页。',
+          '登录/扫码/验证码：不要猜测或编造账号密码。遇到登录页先 browser_focus 把窗口带给用户，请用户手动登录，再用 browser_wait 等待并重新 snapshot。',
+          '安全：提交表单、发布文档、发送消息、删除数据等有外部副作用的动作，先向用户说明将要做什么并确认；只执行用户要求范围内的操作。'
+        ].join('\n'))
+      }
+    } catch {}
+  }
   const mem = await readMemory(task)
   if (mem) extraParts.push('【任务记忆】\n' + mem.slice(0, 2000))
   if (session.summary) extraParts.push('【会话摘要】\n' + session.summary)
@@ -1600,6 +1614,7 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   // 执行体有文件工具：让它把重要信息沉淀到 keyinfo.md，任务信息页可直接查看
   const nativeBase = (env && env.unixPath) || resolveTaskEnv(S, task).unixPath || task.path
   extraParts.push(`【关键信息记录】当用户提供或你确认了账号、密码、密钥、API Key、关键人名等重要信息时，用文件工具把要点追加到 ${taskJoin(String(nativeBase).replace(/[\\/]+$/, ''), '.zzwork', 'keyinfo.md')}，每行一条，不要编造。`)
+  extraParts.push(`【产出物位置】需要给用户查看或打开的文件（报告、截图、导出的数据等）直接放在会话目录 ${String(nativeBase).replace(/[\\/]+$/, '')} 下，用清晰的文件名；.zzwork 目录只放内部状态，不要把交付物放进去。`)
   const systemExtra = extraParts.join('\n\n')
   // 易变内容（看板/跨任务清单）走用户消息尾部，claude-code 的 --append-system-prompt 保持稳定以命中前缀缓存
   const volatileParts = []

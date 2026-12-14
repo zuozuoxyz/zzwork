@@ -484,6 +484,14 @@ async function prepareInjection(task, env, selection, systemExtra) {
       }
     }
   }
+  // 内置浏览器：本机任务始终注入 zzwork-browser MCP，让 AI 能操作可见浏览器窗口。
+  // 远端/WSL 执行体访问不到本机 127.0.0.1，暂不注入。
+  if (env.kind === 'local' && task && task.id) {
+    try {
+      const bc = require('../main/services/browser').mcpConfig(task)
+      if (bc) servers[bc.name] = { command: bc.command, args: bc.args, env: bc.env }
+    } catch {}
+  }
   try {
     const content = JSON.stringify({ mcpServers: servers }, null, 2)
     if (env.kind === 'ssh') {

@@ -79,6 +79,15 @@ const connecting = new Set()
 const executing = new Set()
 const execRuns = new Map()   // taskId -> runId，用于执行中「忽略」时中止回合
 
+// 总开关：暂停后停止自动检查、实时监听、偏好训练和后台核实；用户可在主动任务页恢复。
+const PAUSED_KEY = 'proactive:paused'
+function isPaused() {
+  try { return getStore().getSetting(PAUSED_KEY, '0') === '1' } catch { return false }
+}
+// 正在跑的自动/手动检查与核实回合，暂停时统一中止
+const checkRuns = new Map()   // sourceId -> runId
+const verifyRuns = new Map()  // taskId -> runId
+
 // 两阶段检查：先粗筛候选，再为每个候选起独立隐藏任务/会话做深度核实。
 const MAX_CANDIDATES = 20
 const VERIFY_CONCURRENCY = 2
@@ -380,9 +389,10 @@ function parseLearnedBlock(text) {
   return m ? m[1].trim() : null
 }
 
-const training = { running: false }
+const training = { running: false, runId: '' }
 
 function trainPreferences(payload) {
+  if (isPaused()) return Promise.resolve({ ok: false, error: '主动任务已暂停' })
   if (training.running) return Promise.resolve({ ok: false, busy: true })
   const fb = readFeedback()
   const unlearned = fb.length - learnedCount()
@@ -395,9 +405,9 @@ function trainPreferences(payload) {
   const manual = readManualSection()
   return new Promise((resolve) => {
     let settled = false
-    const done = (v) => { if (!settled) { settled = true; training.running = false; resolve(v) } }
+    const done = (v) => { if (!settled) { settled = true; training.running = false; training.runId = ''; resolve(v) } }
     try {
-      chat.send({
+      const p = chat.send({
         taskId: learner.id, sessionId: session.id, text: trainPrompt(digest, manual),
         onFinish: ({ status }) => {
           if (status !== 'done') return done({ ok: false, error: '学习回合未完成' })
@@ -412,12 +422,16 @@ function trainPreferences(payload) {
           } catch (e) { done({ ok: false, error: e.message }) }
         }
       })
+      if (p && typeof p.then === 'function') {
+        p.then((r) => { training.runId = (r && r.runId) || '' }).catch(() => {})
+      } else if (p && p.runId) training.runId = p.runId
     } catch (e) { done({ ok: false, error: e.message }) }
   })
 }
 
 // 检查后按「累计≥10 条」或「距上次≥1 天」自动训练。
 function maybeTrain() {
+  if (isPaused()) return
   try {
     const unlearned = readFeedback().length - learnedCount()
     if (unlearned <= 0) return
@@ -431,6 +445,7 @@ let trainTimer = null
 
 function scheduleDailyTraining(delay) {
   if (process.env.ZZWORK_PROACTIVE_TRAIN_DISABLE === '1') return
+  if (isPaused()) return
   if (trainTimer) return
   let wait = delay
   if (wait == null) {
@@ -444,6 +459,7 @@ function scheduleDailyTraining(delay) {
 
 async function runDailyTraining() {
   trainTimer = null
+  if (isPaused()) return
   if (training.running) { scheduleDailyTraining(60 * 60 * 1000); return }
   try { await trainPreferences({}) } catch {}
   // 从本轮完成起再排 24 小时；不能读回刚触发的旧时间，否则 60 秒后又会跑一轮
@@ -1256,6 +1272,7 @@ function updateVerifyResult(taskId, decision, data, err) {
 }
 
 async function verifyCandidate(taskId) {
+  if (isPaused()) return
   const S = getStore()
   const t = S.getTask(taskId)
   if (!t) return
@@ -1290,10 +1307,32 @@ async function verifyCandidate(taskId) {
         }
       })
       if (p && typeof p.then === 'function') {
-        p.then((r) => { runId = r && r.runId; if (timedOut && runId) { try { chat.stop(runId) } catch {} } }).catch(() => {})
-      } else if (p && p.runId) runId = p.runId
+        p.then((r) => {
+          runId = r && r.runId
+          if (runId) verifyRuns.set(t.id, runId)
+          if (isPaused() && runId) { try { chat.stop(runId) } catch {} }
+          if (timedOut && runId) { try { chat.stop(runId) } catch {} }
+        }).catch(() => {})
+      } else if (p && p.runId) {
+        runId = p.runId
+        verifyRuns.set(t.id, runId)
+      }
     } catch (e) { sendErr = (e && e.message) || String(e); finish({ ok: false, error: sendErr }) }
   })
+  verifyRuns.delete(t.id)
+  // 暂停导致的中止：保留「待核实」，恢复后继续，不记为错误
+  if (isPaused()) {
+    try {
+      const cur = S.getTask(t.id)
+      const mm = parseMeta(cur && cur.meta)
+      if (cur && mm.proactiveRole === 'item' && !mm.proactiveDecision) {
+        const next = { ...mm, proactiveStage: 'candidate', verifyPending: true }
+        delete next.verifyError
+        S.updateTask(t.id, { meta: JSON.stringify(next) })
+      }
+    } catch {}
+    return
+  }
   if (round.timeout) { updateVerifyResult(t.id, 'error', null, '核实超时已中止'); return }
   if (!round.ok) {
     let detail = round.error || ''
@@ -1315,6 +1354,7 @@ async function verifyCandidate(taskId) {
 
 function enqueueVerify(taskId) {
   if (!taskId) return false
+  if (isPaused()) return false
   // 同一待办正在核实：记一笔，等本轮结束再补一轮，避免新 attach 的内容被吞掉
   if (verifyingIds.has(taskId)) { verifyAgain.add(taskId); return false }
   verifyingIds.add(taskId)
@@ -1337,11 +1377,13 @@ function pumpVerify() {
   }
 }
 function resumeVerifications() {
+  if (isPaused()) return
   const S = getStore()
   for (const t of S.listTasks()) {
     if (t.scope !== 'proactive') continue
     const m = parseMeta(t.meta)
-    if (m.proactiveRole === 'item' && (m.proactiveStage === 'verifying' || m.verifyPending)) {
+    if (m.proactiveRole !== 'item' || m.proactiveDecision || t.status === 'done') continue
+    if (m.proactiveStage === 'verifying' || m.proactiveStage === 'candidate' || m.verifyPending) {
       try { enqueueVerify(t.id) } catch {}
     }
   }
@@ -1420,8 +1462,10 @@ let autoNextAt = 0
 let autoLastAt = 0
 
 function autoCheckStatus() {
+  const paused = isPaused()
   return {
-    enabled: process.env.ZZWORK_PROACTIVE_AUTO_DISABLE !== '1',
+    enabled: process.env.ZZWORK_PROACTIVE_AUTO_DISABLE !== '1' && !paused,
+    paused,
     intervalMs: AUTO_CHECK_MS,
     lastAt: autoLastAt,
     nextAt: autoNextAt,
@@ -1431,6 +1475,7 @@ function autoCheckStatus() {
 
 function scheduleAutoCheck(delay) {
   if (process.env.ZZWORK_PROACTIVE_AUTO_DISABLE === '1') return
+  if (isPaused()) { autoNextAt = 0; return }
   if (autoTimer) return
   let wait = delay
   if (wait == null) {
@@ -1456,6 +1501,7 @@ async function runAutoCheck() {
   autoTimer = null
   autoNextAt = 0
   if (process.env.ZZWORK_PROACTIVE_AUTO_DISABLE === '1') return
+  if (isPaused()) return
   if (autoRunning) { scheduleAutoCheck(5 * 60 * 1000); return }
   // 用户手动检查还没跑完：5 分钟后再试，避免同一时间堆两轮模型侦察
   if (inflight.size) { scheduleAutoCheck(5 * 60 * 1000); return }
@@ -1478,6 +1524,7 @@ function feishuRealtimeStatus() {
 
 // 飞书桌面通知只是一根“该去查一下”的引线：不读通知内容，立刻跑一遍官方搜索接口。
 function triggerFeishuRealtime() {
+  if (isPaused()) return
   if (process.env.ZZWORK_PROACTIVE_NOTIFY_TRIGGER === '0') return
   if (rtBackoffMs > 0) return
   if (rtTriggerTimer) return
@@ -1548,6 +1595,7 @@ function isoLark(ms) {
 }
 
 async function feishuRealtimeTick() {
+  if (isPaused()) { rtStatus = { ok: null, message: '已暂停', at: Date.now() }; return }
   if (rtInFlight) return
   rtInFlight = true
   const S = getStore()
@@ -1590,6 +1638,8 @@ async function feishuRealtimeTick() {
       rtStatus = { ok: false, message: '实时监听失败：无法确认当前用户身份', at: Date.now() }
       return
     }
+    // 等待 API 期间用户可能已暂停：不要再用刚拿到的数据落新待办
+    if (isPaused()) return
     const msgs = (j.data && Array.isArray(j.data.messages)) ? j.data.messages : []
     const collector = ensureCollector(S, src)
     let created = 0, found = 0, lastCand = null
@@ -1644,6 +1694,7 @@ async function feishuRealtimeTick() {
 
 function ensureFeishuRealtime() {
   if (process.env.ZZWORK_PROACTIVE_RT_DISABLE === '1') return
+  if (isPaused()) return
   if (rtTimer) return
   // 飞书桌面通知是低延迟引线；拿不到通知权限时只是不启用，分钟级轮询照常。
   try { notifyWatch.start(triggerFeishuRealtime) } catch {}
@@ -1658,6 +1709,13 @@ function ensureFeishuRealtime() {
 function stopFeishuRealtime() {
   if (rtTimer) { try { clearTimeout(rtTimer) } catch {} }
   rtTimer = null
+}
+
+function stopRealtimeAll() {
+  stopFeishuRealtime()
+  if (rtTriggerTimer) { try { clearTimeout(rtTriggerTimer) } catch {} }
+  rtTriggerTimer = null
+  try { notifyWatch.stop() } catch {}
 }
 
 // 第一阶段：只读粗筛候选；不做深度核实，逐点核实交给 verifyPrompt。
@@ -1691,6 +1749,7 @@ function emitCheck(o) {
 }
 
 async function check(payload) {
+  if (isPaused()) return { results: [], attempted: 0, paused: true }
   const sourceId = payload && payload.sourceId
   const auto = !!(payload && payload.auto)
   const targets = sourceId ? SOURCES.filter((s) => s.id === sourceId) : SOURCES
@@ -1700,6 +1759,7 @@ async function check(payload) {
   // 执行体卡死/死循环/等一个没人回答的提问时中止该回合，避免 check() 永远挂住。
   const roundTimeoutMs = Number(process.env.ZZWORK_PROACTIVE_CHECK_MS) || 5 * 60 * 1000
   for (const src of targets) {
+    if (isPaused()) break
     if (inflight.has(src.id)) {
       results.push({ sourceId: src.id, ok: false, busy: true, skipped: true })
       if (!auto) emitCheck({ phase: 'skip', sourceId: src.id, name: src.name, reason: '忙碌中' })
@@ -1716,6 +1776,7 @@ async function check(payload) {
     }
     // 每轮检查前强制刷新一次飞书认证（check_auth.py 会重写 env），避免用过期 token 侦察
     const st = await probeSource(src, { refreshAuth: true })
+    if (isPaused()) break
     if (!st.connected) {
       // 未连接：直接跳过该源并明确提示去重新连接（不再继续往下跑侦察回合）。
       const base = st.reason || '未连接'
@@ -1759,12 +1820,22 @@ async function check(payload) {
           })
           // 捕获 runId：若超时先于 send 解析发生，则拿到后补一次中止，确保真的停掉回合。
           if (p && typeof p.then === 'function') {
-            p.then((r) => { runId = r && r.runId; if (timedOut && runId) { try { chat.stop(runId) } catch {} } }).catch(() => {})
+            p.then((r) => {
+              runId = r && r.runId
+              if (runId) checkRuns.set(src.id, runId)
+              if (isPaused() && runId) { try { chat.stop(runId) } catch {} }
+              if (timedOut && runId) { try { chat.stop(runId) } catch {} }
+            }).catch(() => {})
           } else if (p && p.runId) {
             runId = p.runId
+            checkRuns.set(src.id, runId)
           }
         } catch (e) { sendErr = (e && e.message) || String(e); finish({ ok: false, error: sendErr }) }
       })
+      if (isPaused()) {
+        results.push({ sourceId: src.id, ok: false, paused: true, skipped: true })
+        break
+      }
       if (round.timeout) {
         const res = { sourceId: src.id, ok: false, error: '侦察超时已中止（该信息源可能卡住），请重试；若仍失败请重新「连接」' }
         results.push(res); emitCheck({ phase: 'error', ...res, name: src.name }); continue
@@ -1802,6 +1873,7 @@ async function check(payload) {
       emitCheck({ phase: 'error', sourceId: src.id, name: src.name, error: e.message })
     } finally {
       inflight.delete(src.id)
+      checkRuns.delete(src.id)
     }
   }
   if (!auto || attempted > 0) {
@@ -1809,6 +1881,32 @@ async function check(payload) {
     maybeTrain()
   }
   return { results, attempted }
+}
+
+// 主动任务总开关：暂停/恢复后台自动化。手动执行已有待办不受影响。
+function setPaused(paused) {
+  const p = !!paused
+  try { getStore().setSetting(PAUSED_KEY, p ? '1' : '0') } catch {}
+  if (p) {
+    if (autoTimer) { try { clearTimeout(autoTimer) } catch {}; autoTimer = null }
+    autoNextAt = 0
+    if (trainTimer) { try { clearTimeout(trainTimer) } catch {}; trainTimer = null }
+    stopRealtimeAll()
+    rtStatus = { ok: null, message: '已暂停', at: Date.now() }
+    verifyQueue.length = 0
+    verifyAgain.clear()
+    for (const rid of checkRuns.values()) { try { chat.stop(rid) } catch {} }
+    for (const rid of verifyRuns.values()) { try { chat.stop(rid) } catch {} }
+    if (training.runId) { try { chat.stop(training.runId) } catch {} }
+    emitCheck({ phase: 'paused', paused: true })
+  } else {
+    scheduleAutoCheck(60 * 1000)
+    ensureFeishuRealtime()
+    scheduleDailyTraining()
+    resumeVerifications()
+    emitCheck({ phase: 'resumed', paused: false })
+  }
+  return { ok: true, paused: p, auto: autoCheckStatus() }
 }
 
 module.exports = {
@@ -1822,6 +1920,7 @@ module.exports = {
   execute,
   check,
   autoCheckStatus,
+  setPaused,
   setSelectedChecks,
   decide,
   updatePlan,
@@ -1838,6 +1937,7 @@ module.exports = {
     ipcMain.handle('zz:proactive:execute', (_e, p) => execute(p || {}))
     ipcMain.handle('zz:proactive:setChecks', (_e, p) => setSelectedChecks(p && p.sourceId, p && p.ids))
     ipcMain.handle('zz:proactive:check', (_e, p) => check(p || {}))
+    ipcMain.handle('zz:proactive:setPaused', (_e, p) => setPaused(!!(p && p.paused)))
     ipcMain.handle('zz:proactive:auto', () => autoCheckStatus())
     ipcMain.handle('zz:proactive:decide', (_e, p) => decide(p || {}))
     ipcMain.handle('zz:proactive:updatePlan', (_e, p) => updatePlan(p || {}))
@@ -1846,13 +1946,16 @@ module.exports = {
     ipcMain.handle('zz:proactive:train', (_e, p) => trainPreferences(p || {}))
     // 上次进程若在执行中退出，先清掉执行标记，避免界面一直卡在「执行中」
     try { recoverStaleExecuting() } catch {}
-    // 应用重启后续跑上次未完成的逐点核实（run 已被标记中断）
-    try { setTimeout(() => { try { resumeVerifications() } catch {} }, 1500) } catch {}
-    // 飞书实时 @ 轮询（user token 不支持 event consume；命中后仍走两阶段核实）
-    try { setTimeout(() => { try { ensureFeishuRealtime() } catch {} }, 3000) } catch {}
-    // 每 30 分钟全量粗筛一次；过期则启动后 1 分钟内补跑
-    try { setTimeout(() => { try { scheduleAutoCheck() } catch {} }, 5000) } catch {}
-    // 每天自动蒸馏一次偏好
-    try { setTimeout(() => { try { scheduleDailyTraining() } catch {} }, 6000) } catch {}
+    // 用户暂停了主动任务：不要在启动时恢复任何后台自动化；待办仍可查看和手动执行。
+    if (!isPaused()) {
+      // 应用重启后续跑上次未完成的逐点核实（run 已被标记中断）
+      try { setTimeout(() => { try { resumeVerifications() } catch {} }, 1500) } catch {}
+      // 飞书实时 @ 轮询（user token 不支持 event consume；命中后仍走两阶段核实）
+      try { setTimeout(() => { try { ensureFeishuRealtime() } catch {} }, 3000) } catch {}
+      // 每 30 分钟全量粗筛一次；过期则启动后 1 分钟内补跑
+      try { setTimeout(() => { try { scheduleAutoCheck() } catch {} }, 5000) } catch {}
+      // 每天自动蒸馏一次偏好
+      try { setTimeout(() => { try { scheduleDailyTraining() } catch {} }, 6000) } catch {}
+    }
   }
 }

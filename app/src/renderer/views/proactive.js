@@ -15,6 +15,7 @@ const proInvoke = (method, payload) => invoke('proactive', method, payload || {}
 const SRC_ICON = { feishu: 'message-circle', meego: 'list-checks', jira: 'bug', gitlab: 'git-merge' }
 
 let checking = false
+let paused = false
 let cachedSources = []
 let cachedItems = []
 // 待处理页签：active=进行中，ignored=忽略，done=已完成
@@ -46,6 +47,8 @@ export function initProactiveView() {
   if (checkAll) checkAll.addEventListener('click', () => runCheck(''))
   const trainBtn = $('#proTrainBtn')
   if (trainBtn) trainBtn.addEventListener('click', () => runTrain())
+  const toggleBtn = $('#proToggleBtn')
+  if (toggleBtn) toggleBtn.addEventListener('click', () => togglePaused().catch(() => {}))
 
   const srcWrap = $('#proSources')
   if (srcWrap) {
@@ -168,6 +171,7 @@ async function runConnect(srcId) {
 }
 
 async function runCheck(srcId) {
+  if (paused) { toast('主动任务已暂停，请先点「启动」'); return }
   if (checking) return
   checking = true
   setCheckAllBusy(true)
@@ -208,12 +212,57 @@ async function runCheck(srcId) {
 function setCheckAllBusy(busy) {
   const btn = $('#proCheckAllBtn')
   const label = $('#proCheckAllLabel')
-  if (btn) btn.disabled = busy
+  if (btn) btn.disabled = busy || paused
   if (label) label.textContent = busy ? '检查中…' : '检查全部'
+}
+
+async function togglePaused() {
+  const next = !paused
+  const btn = $('#proToggleBtn')
+  if (btn) btn.disabled = true
+  try {
+    const r = await proInvoke('setPaused', { paused: next })
+    paused = !!(r && r.paused)
+    renderPauseButton()
+    toast(paused ? '主动任务已暂停：自动检查、实时监听和偏好更新已停止' : '主动任务已启动')
+    await renderProactive()
+  } catch (e) {
+    toast('切换主动任务状态失败：' + (e.message || e), 'err', 5000)
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
+function renderPauseButton() {
+  const btn = $('#proToggleBtn')
+  if (!btn) return
+  const icon = paused ? 'play' : 'pause'
+  btn.innerHTML = `${ic(icon, 13)}<span id="proToggleLabel">${paused ? '启动' : '暂停'}</span>`
+  btn.title = paused
+    ? '启动主动任务：恢复自动检查、飞书实时监听和偏好更新'
+    : '暂停主动任务：停止自动检查、飞书实时监听和偏好更新'
+  btn.classList.toggle('pri', paused)
+  renderPauseDisabled()
+}
+
+function renderPauseDisabled() {
+  const all = $('#proCheckAllBtn')
+  if (all) {
+    all.disabled = paused || checking
+    all.title = paused ? '主动任务已暂停，请先启动' : ''
+  }
+  const train = $('#proTrainBtn')
+  if (train) {
+    train.disabled = paused
+    train.title = paused
+      ? '主动任务已暂停，请先启动'
+      : '每天会自动根据采纳/忽略记录更新偏好（写入主动任务 CLAUDE.md）；也可点此立即触发'
+  }
 }
 
 // 手动触发「更新偏好」：把最近的采纳/忽略交给执行体归纳，写回主动任务 CLAUDE.md。
 async function runTrain() {
+  if (paused) { toast('主动任务已暂停，请先点「启动」'); return }
   const btn = $('#proTrainBtn')
   const label = $('#proTrainLabel')
   if (btn && btn.disabled) return
@@ -376,6 +425,9 @@ function renderSources(list) {
   const el = $('#proSources')
   if (!el) return
   if (!Array.isArray(list) || !list.length) { el.innerHTML = '<div class="hint" style="padding:8px 2px">暂无信息源</div>'; return }
+  // 先同步总开关状态，下面的检查按钮/禁用态都依赖它
+  const auto = list[0] && list[0].auto
+  paused = !!(auto && auto.paused)
   el.innerHTML = list.map((s) => {
     const isQuery = s.kind === 'query'
     const dot = s.connected ? 'ok' : (s.installed && s.authed ? 'warn' : 'bad')
@@ -383,8 +435,8 @@ function renderSources(list) {
     const rt = s.realtime
     const trig = rt && rt.trigger
     const trigTxt = trig && trig.supported && trig.at ? (trig.available ? ' · 通知触发' : ' · 通知触发不可用') : ''
-    const rtTxt = (rt && rt.ok === true ? ' · 实时监听中' : rt && rt.ok === false ? ' · 实时监听失败' : '') + trigTxt
-    const rtTitle = [rt && rt.message, trig && trig.message].filter(Boolean).join('\n')
+    const rtTxt = paused ? ' · 已暂停' : ((rt && rt.ok === true ? ' · 实时监听中' : rt && rt.ok === false ? ' · 实时监听失败' : '') + trigTxt)
+    const rtTitle = paused ? '主动任务已暂停' : [rt && rt.message, trig && trig.message].filter(Boolean).join('\n')
     const rtHtml = rtTxt ? `<span title="${esc(rtTitle)}">${esc(rtTxt)}</span>` : ''
     const meta = s.connected
       ? (isQuery
@@ -398,7 +450,7 @@ function renderSources(list) {
     const checksHtml = checks.length
       ? `<div class="pchecks"><span class="pchk-hd" title="检查时的时间范围">${checksHead}</span>${checks.map((c) => `<label class="pcheck" title="${esc(c.hint || '')}"><input type="checkbox" data-check="${esc(c.id)}" ${c.selected ? 'checked' : ''}><span>${esc(c.label)}</span></label>`).join('')}</div>`
       : ''
-    const checkEnabled = s.connected && (isQuery ? someSelected : true)
+    const checkEnabled = !paused && s.connected && (isQuery ? someSelected : true)
     return `<div class="prosrc" data-src="${esc(s.id)}">
       <div class="psrow">
         <span class="psdot ${dot}"></span>
@@ -406,17 +458,19 @@ function renderSources(list) {
         <span class="psname">${esc(s.name)}</span>
         <span class="psstate">${esc(stateTxt)}</span>
         <span class="sp"></span>
-        <button class="btn sm" data-act="check" ${checkEnabled ? '' : 'disabled'}>检查</button>
+        <button class="btn sm" data-act="check" ${checkEnabled ? '' : 'disabled'} title="${paused ? '主动任务已暂停，请先启动' : ''}">检查</button>
         <button class="btn sm ${s.connected ? '' : 'pri'}" data-act="connect">连接</button>
       </div>
       <div class="psmeta">${meta}</div>
       ${checksHtml}
     </div>`
   }).join('')
-  const auto = list[0] && list[0].auto
+  renderPauseButton()
   const ah = $('#proAutoHint')
   if (ah) {
-    if (auto && auto.enabled) {
+    if (paused) {
+      ah.textContent = '主动任务已暂停：自动检查、飞书实时监听和偏好更新均已停止；已有待办仍可手动执行。'
+    } else if (auto && auto.enabled) {
       const minutes = Math.max(1, Math.round(Number(auto.intervalMs || 0) / 60000))
       const last = auto.lastAt
         ? new Date(auto.lastAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
@@ -426,6 +480,8 @@ function renderSources(list) {
       ah.textContent = ''
     }
   }
+  const entry = $('#openProactiveBtn')
+  if (entry) entry.title = paused ? '主动任务 · 已暂停' : '主动任务 · 从飞书/Jira 等主动发现并处理待办'
   refreshIcons()
 }
 
