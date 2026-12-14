@@ -109,9 +109,9 @@ function parseTaskMeta(m) {
 function isInternalTask(t) {
   if (!t) return false
   const scope = t.scope || 'long'
-  if (scope === 'note' || scope === 'onboard' || scope === 'proactive') return true
+  if (scope === 'note' || scope === 'onboard' || scope === 'proactive' || scope === 'orchestrator') return true
   const m = parseTaskMeta(t.meta)
-  return !!(m.notesVault || m.onboarding || m.proactiveRole)
+  return !!(m.notesVault || m.onboarding || m.proactiveRole || m.orchestrator)
 }
 
 // 当前平台上真实存在的本地绝对路径；另一平台的绝对路径（如 macOS 上的 D:\...）不参与迁移

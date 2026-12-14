@@ -1,6 +1,6 @@
 // 短期任务看板：卡片复用 tasks(scope='board')，进行中卡片内嵌 AI 会话
 import { invoke, store, env as envApi, chat as chatApi, onChatEvent, fsapi } from '../lib/api.js'
-import { state, emit, modelsForAgent } from '../lib/state.js'
+import { state, emit, on, modelsForAgent } from '../lib/state.js'
 import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 import { reloadBoard } from '../lib/data.js'
 import { renderMarkdown, openImageZoom, bindMarkdownClicks } from '../components/markdown.js'
@@ -44,6 +44,10 @@ export function initBoardView() {
     body.addEventListener('dragleave', onDragLeave)
     body.addEventListener('drop', onDrop)
   }
+  // 总管/文件监听等外部创建/更新任务后，看板打开时即时刷新
+  on('tasks-changed', () => {
+    if (state.mode === 'board' || state.pane === 'board') renderBoard().catch(() => {})
+  })
   // 卡片执行完被自动命名后：更新本地名称并在看板视图下即时重绘
   onChatEvent((ev) => {
     if (!ev || ev.type !== 'taskRenamed') return
@@ -392,7 +396,7 @@ function openEditor(card, existing) {
     // 回车保存、Esc 取消，避免只能靠点按钮关闭
     mask.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') { e.preventDefault(); finish({ cancel: true }) }
-      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finish({ save: true, ...collect() }) }
+      else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && (e.ctrlKey || e.metaKey)) { e.preventDefault(); finish({ save: true, ...collect() }) }
     })
     setTimeout(() => { const t = mask.querySelector('#bcTitle'); if (t) t.focus() }, 30)
   })

@@ -272,7 +272,9 @@ export function openAuthDialog(opts) {
     document.addEventListener('keydown', onKey, true)
     mask.querySelector('[data-act="close"]').addEventListener('click', () => close({ ok: false, canceled: true }))
     mask.querySelector('[data-act="send"]').addEventListener('click', doSend)
-    inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSend() } })
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); doSend() }
+    })
 
     // 启动（或重试）认证回合：订阅就绪后再启动，避免错过早期流。
     async function beginConnect() {

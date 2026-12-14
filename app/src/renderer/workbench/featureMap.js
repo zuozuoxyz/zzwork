@@ -84,7 +84,9 @@ export function initFeatureMap() {
   setupFullscreen(host, $('#fmFullscreen'), () => fitView())
   $('#fmDiscuss').addEventListener('click', discuss)
   $('#fmSend').addEventListener('click', sendAsk)
-  $('#fmAsk').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); sendAsk() } })
+  $('#fmAsk').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendAsk() }
+  })
 
   svg.addEventListener('pointerdown', onDown)
   svg.addEventListener('pointermove', onMove)

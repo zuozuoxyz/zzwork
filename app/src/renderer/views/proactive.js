@@ -17,6 +17,8 @@ const SRC_ICON = { feishu: 'message-circle', meego: 'list-checks', jira: 'bug', 
 let checking = false
 let cachedSources = []
 let cachedItems = []
+// 待处理页签：active=进行中，ignored=忽略，done=已完成
+let itemTab = 'active'
 // 检查进度：sourceId -> { name, phase, found, created, updated, error, reason, taskId, sessionId, items }
 let checkProgress = {}
 // 检查采集器的流式缓冲：taskId -> { text, thinking }，供详情对话框回放
@@ -71,6 +73,16 @@ export function initProactiveView() {
         // 查询式信息源的「检查」按钮随勾选情况启用/禁用，勾选后即时刷新
         if (s && s.kind === 'query') renderSources(cachedSources)
       }).catch((err) => toast('保存获取项失败：' + (err.message || err), 'err'))
+    })
+  }
+
+  const tabWrap = $('#proTabs')
+  if (tabWrap) {
+    tabWrap.addEventListener('click', (e) => {
+      const t = e.target.closest('[data-tab]')
+      if (!t) return
+      itemTab = t.getAttribute('data-tab') || 'active'
+      renderItems().catch(() => {})
     })
   }
 
@@ -175,8 +187,11 @@ async function runCheck(srcId) {
     if (!results.length) toast('没有可检查的信息源')
     else if (good.length) {
       const found = good.reduce((n, x) => n + (x.found || 0), 0)
-      const added = good.reduce((n, x) => n + ((x.created || 0) + (x.updated || 0)), 0)
-      toast(`检查完成：发现 ${found} 项，已加入待处理 ${added} 项` + (bad.length ? `，${bad.length} 个源跳过` : ''))
+      const verifying = good.reduce((n, x) => n + (x.verifying || 0), 0)
+      const skipped = bad.length ? `，${bad.length} 个源跳过` : ''
+      toast(found
+        ? `检查完成：发现 ${found} 个候选，正在后台逐点核实${verifying ? `（${verifying} 个）` : ''}${skipped}`
+        : `检查完成：没有发现候选${skipped}`)
     } else {
       const first = bad[0]
       toast('检查未成功：' + ((first && (first.error || (first.busy ? '忙碌中' : ''))) || '未知原因'), 'err', 5000)
@@ -241,10 +256,58 @@ function handleCheckEvent(ev) {
     renderProgress()
     return
   }
+  if (ev.phase === 'realtime') {
+    // 实时监听命中新 @：刷新待处理/红点/信息源状态
+    if (ev.found) {
+      renderItems().catch(() => {})
+      updateProactiveBadge().catch(() => {})
+      proInvoke('sources').then((list) => renderSources(Array.isArray(list) ? list : [])).catch(() => {})
+    }
+    return
+  }
+  if (ev.phase === 'collected') {
+    // 第一阶段粗筛完成：候选已落库，后台开始逐点核实
+    const p = checkProgress[ev.sourceId] || (checkProgress[ev.sourceId] = { name: ev.name || '' })
+    if (ev.name) p.name = ev.name
+    p.found = ev.found || 0
+    p.created = ev.created || 0
+    p.updated = ev.updated || 0
+    p.verifyTotal = (p.verifyTotal || 0) + (ev.verifying || 0) + (ev.reverified || 0)
+    p.verifyDone = p.verifyDone || 0
+    p.phase = ((ev.verifying || 0) + (ev.reverified || 0)) > 0 ? 'verifying' : 'done'
+    delete p.live
+    renderProgress()
+    renderItems().catch(() => {})
+    return
+  }
+  if (ev.phase === 'verify-start') {
+    const p = checkProgress[ev.sourceId]
+    if (p) { p.verifyRunning = (p.verifyRunning || 0) + 1; renderProgress() }
+    return
+  }
+  if (ev.phase === 'verify-done') {
+    const p = checkProgress[ev.sourceId]
+    if (p) {
+      p.verifyRunning = Math.max(0, (p.verifyRunning || 0) - 1)
+      p.verifyDone = (p.verifyDone || 0) + 1
+      if (p.verifyTotal != null && p.verifyDone >= p.verifyTotal && !p.verifyRunning) p.phase = 'done'
+      renderProgress()
+    }
+    // 有事项核实完成：立即刷新待处理列表/红点（drop 的不会出现）
+    renderItems().catch(() => {})
+    updateProactiveBadge().catch(() => {})
+    return
+  }
+  if (ev.phase === 'exec-done') {
+    renderItems().catch(() => {})
+    updateProactiveBadge().catch(() => {})
+    return
+  }
   if (ev.phase === 'all-done') {
     checking = false
     setCheckAllBusy(false)
     renderProgress()
+    renderItems().catch(() => {})
     return
   }
   const p = checkProgress[ev.sourceId] || (checkProgress[ev.sourceId] = { name: ev.name || '' })
@@ -267,15 +330,18 @@ function renderProgress() {
   if (!entries.length) { el.hidden = true; el.innerHTML = ''; return }
   el.hidden = false
   el.innerHTML = entries.map(([sid, p]) => {
-    const dot = p.phase === 'running' ? 'run' : p.phase === 'done' ? 'ok' : p.phase === 'skip' ? 'warn' : 'bad'
-    const running = p.phase === 'running'
+    const verifying = p.phase === 'verifying'
+    const dot = (p.phase === 'running' || verifying) ? 'run' : p.phase === 'done' ? 'ok' : p.phase === 'skip' ? 'warn' : 'bad'
+    const running = p.phase === 'running' || verifying
     let stateTxt = ''
-    if (running) stateTxt = '检查中…'
-    else if (p.phase === 'done') stateTxt = `找到 ${p.found || 0} 项` + ((p.created || p.updated) ? `（新增 ${p.created || 0} · 更新 ${p.updated || 0}）` : '')
+    if (p.phase === 'running') stateTxt = '检查中…'
+    else if (verifying) {
+      stateTxt = `发现 ${p.found || 0} 个候选 · 核实中 ${p.verifyDone || 0}/${p.verifyTotal || '…'}`
+    } else if (p.phase === 'done') stateTxt = `找到 ${p.found || 0} 项` + ((p.created || p.updated) ? `（新增 ${p.created || 0} · 更新 ${p.updated || 0}）` : '')
     else if (p.phase === 'skip') stateTxt = '跳过：' + (p.reason || '未连接')
     else stateTxt = '失败：' + (p.error || '未知错误')
     // 运行中把「当前动作/最新一行」直接显示在这一行，点行看完整实时流；结束后回到状态文案
-    const middle = running
+    const middle = p.phase === 'running'
       ? `<span class="pplive" title="${esc(p.live || '')}">${esc(p.live || stateTxt)}</span>`
       : `<span class="ppstate">${esc(stateTxt)}</span><span class="sp"></span>`
     const clickable = !!p.taskId
@@ -314,10 +380,16 @@ function renderSources(list) {
     const isQuery = s.kind === 'query'
     const dot = s.connected ? 'ok' : (s.installed && s.authed ? 'warn' : 'bad')
     const stateTxt = s.connected ? (isQuery ? '已连接 · 可查询' : '已连接') : !s.installed ? '未安装' : !s.authed ? '未认证' : (s.appUser ? '身份不一致' : '未登录账号')
+    const rt = s.realtime
+    const trig = rt && rt.trigger
+    const trigTxt = trig && trig.supported && trig.at ? (trig.available ? ' · 通知触发' : ' · 通知触发不可用') : ''
+    const rtTxt = (rt && rt.ok === true ? ' · 实时监听中' : rt && rt.ok === false ? ' · 实时监听失败' : '') + trigTxt
+    const rtTitle = [rt && rt.message, trig && trig.message].filter(Boolean).join('\n')
+    const rtHtml = rtTxt ? `<span title="${esc(rtTitle)}">${esc(rtTxt)}</span>` : ''
     const meta = s.connected
       ? (isQuery
-        ? '可查询 MR / 流水线 / issue 等；勾选获取项后才参与检查' + (s.identity ? ' · 身份 ' + esc(s.identity) : '')
-        : `身份 ${esc(s.identity || '')}${s.skill ? ' · Skill: ' + esc(s.skill) : ''}`)
+        ? '可查询 MR / 流水线 / issue 等；勾选获取项后才参与检查' + (s.identity ? ' · 身份 ' + esc(s.identity) : '') + rtHtml
+        : `身份 ${esc(s.identity || '')}${s.skill ? ' · Skill: ' + esc(s.skill) : ''}${rtHtml}`)
       : esc(s.reason || '')
     const checks = Array.isArray(s.checks) ? s.checks : []
     const someSelected = checks.some((c) => c.selected)
@@ -341,6 +413,19 @@ function renderSources(list) {
       ${checksHtml}
     </div>`
   }).join('')
+  const auto = list[0] && list[0].auto
+  const ah = $('#proAutoHint')
+  if (ah) {
+    if (auto && auto.enabled) {
+      const minutes = Math.max(1, Math.round(Number(auto.intervalMs || 0) / 60000))
+      const last = auto.lastAt
+        ? new Date(auto.lastAt).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : '尚未运行'
+      ah.textContent = `自动检查：每 ${minutes} 分钟一次 · 上次：${last} · 偏好每天自动更新` + (auto.running ? ' · 正在检查…' : '')
+    } else {
+      ah.textContent = ''
+    }
+  }
   refreshIcons()
 }
 
@@ -359,46 +444,81 @@ async function renderItems() {
   cachedItems = Array.isArray(list) ? list : []
   const { replyAt, readAt } = await unreadMaps()
   const isUnread = (id) => (replyAt[id] || 0) > (readAt[id] || 0)
+  const tabs = [
+    { id: 'active', label: '进行中' },
+    { id: 'ignored', label: '忽略' },
+    { id: 'done', label: '已完成' }
+  ]
+  const counts = {}
+  for (const t of tabs) counts[t.id] = list.filter((x) => x.bucket === t.id).length
+  const tabWrap = $('#proTabs')
+  if (tabWrap) {
+    tabWrap.innerHTML = tabs.map((t) => `<div class="pro-tab${itemTab === t.id ? ' on' : ''}" data-tab="${t.id}">${t.label}<span class="n">${counts[t.id]}</span></div>`).join('')
+  }
   const cnt = $('#proCount')
-  const pending = list.filter((x) => !x.decision).length
-  if (cnt) cnt.textContent = !list.length ? '' : (pending ? pending + ' 项待确认' : '已全部处理')
-  if (!list.length) {
-    el.innerHTML = '<div class="pro-empty">还没有待处理事项。先在左侧「连接」信息源，再点「检查」或「检查全部」。</div>'
+  const need = list.filter((x) => x.bucket === 'active' && !x.decision).length
+  if (cnt) cnt.textContent = !list.length ? '' : (need ? need + ' 项待确认' : '已全部处理')
+  const visible = list.filter((x) => x.bucket === itemTab)
+  if (!visible.length) {
+    const empty = itemTab === 'ignored'
+      ? '还没有忽略的事项。'
+      : itemTab === 'done'
+        ? '还没有已完成的事项。'
+        : '还没有进行中的事项。先在左侧「连接」信息源，再点「检查」或「检查全部」。'
+    el.innerHTML = `<div class="pro-empty">${empty}</div>`
     refreshIcons()
     return
   }
-  el.innerHTML = list.map((it) => {
+  el.innerHTML = visible.map((it) => {
     const un = isUnread(it.id)
     const src = cachedSources.find((s) => s.id === it.source)
     const srcName = src ? src.name : (it.source || '')
-    const done = it.status === 'done'
     const dec = it.decision || ''
     const decided = dec === 'adopt' || dec === 'adopt_edited' || dec === 'ignore'
     const decLabel = dec === 'ignore' ? '已忽略' : dec === 'adopt_edited' ? '已采纳·改后' : '已采纳'
     const decCls = dec === 'ignore' ? 'ign' : 'adp'
-    const right = done
-      ? '<span class="pidone">已完成</span>'
-      : decided
-        ? `<span class="pdec ${decCls}">${esc(decLabel)}</span>`
-        : (un ? '<span class="pineed">待确认</span>' : '')
+    const autoIgnored = it.bucket === 'ignored' && it.stage === 'dropped' && dec !== 'ignore'
+    let right = ''
+    if (it.bucket === 'ignored') {
+      right = `<span class="pdec ign" title="${esc(it.dropReason || '')}">${autoIgnored ? '自动忽略' : '已忽略'}</span>`
+    } else if (it.bucket === 'done') {
+      right = '<span class="pidone">已完成</span>'
+    } else if (it.executing) {
+      right = '<span class="piverify"><span class="tspin"></span>执行中</span>'
+    } else if (it.executeError) {
+      right = `<span class="pdec ign" title="${esc(it.executeError)}">执行失败</span>`
+    } else if (decided) {
+      right = `<span class="pdec ${decCls}">${esc(decLabel)}</span>`
+    } else if (it.verifyPending || it.stage === 'verifying' || it.stage === 'candidate') {
+      right = '<span class="piverify"><span class="tspin"></span>核实中</span>'
+    } else {
+      right = '<span class="pineed">待确认</span>'
+    }
     const steps = Array.isArray(it.steps) ? it.steps : []
-    const acts = (!decided && !done)
+    const canAct = it.bucket === 'active' && (!decided || it.executeError)
+    const runLabel = it.executeError ? '重试执行' : '执行'
+    const acts = it.bucket === 'active' && it.executing
       ? `<div class="piact">
-          <button class="pib adp" data-act="run" title="确认并按方案自动执行（执行前可点卡片跟模型调整方案）"><i data-lucide="play" style="width:12px;height:12px"></i>执行</button>
+          <button class="pib adp" disabled title="正在执行，完成或失败后自动更新"><i data-lucide="loader-circle" style="width:12px;height:12px"></i>执行中</button>
+          <button class="pib ign" data-act="ignore" title="中止执行并忽略（会记入偏好训练）"><i data-lucide="x" style="width:12px;height:12px"></i>忽略</button>
+        </div>`
+      : canAct
+        ? `<div class="piact">
+          <button class="pib adp" data-act="run" title="确认并按方案自动执行（执行前可点卡片跟模型调整方案）"><i data-lucide="play" style="width:12px;height:12px"></i>${runLabel}</button>
           <button class="pib ign" data-act="ignore" title="无需处理/噪音，忽略（会记入偏好训练）"><i data-lucide="x" style="width:12px;height:12px"></i>忽略</button>
         </div>`
-      : ''
-    return `<div class="pitem${done ? ' done' : ''}${decided ? ' decided ' + decCls : ''}" data-task="${esc(it.id)}">
+        : ''
+    return `<div class="pitem${it.bucket === 'done' ? ' done' : ''}${it.bucket === 'ignored' ? ' decided ign' : ''}${it.bucket === 'active' && decided ? ' decided ' + decCls : ''}" data-task="${esc(it.id)}">
       <div class="pirow">
-        <span class="pidot${un ? ' on' : ''}" title="${un ? '需要确认' : ''}"></span>
+        <span class="pidot${un && it.bucket === 'active' ? ' on' : ''}" title="${un && it.bucket === 'active' ? '需要确认' : ''}"></span>
         <span class="pic">${ic(SRC_ICON[it.source] || 'circle', 13)}</span>
         <span class="pit">${esc(it.name)}</span>
         <span class="sp"></span>
         <span class="pisrc">${esc(srcName)}</span>
         ${right}
       </div>
-      ${it.summary ? `<div class="pisum"${it.verify ? ` title="已核实：${esc(it.verify)}"` : ''}>${esc(it.summary)}</div>` : ''}
-      ${steps.length ? `<ol class="pisteps">${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
+      ${it.summary ? `<div class="pisum"${it.verify ? ` title="核实依据：${esc(it.verify)}"` : ''}>${esc(it.summary)}</div>` : ''}
+      ${steps.length ? `<div class="pistept">执行动作</div><ol class="pisteps">${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
       ${acts}
     </div>`
   }).join('')
@@ -423,7 +543,11 @@ async function openItemDialog(id, autoExec) {
   if (!it) { toast('待办信息已更新，请稍后重试', 'err'); return }
   try { await markTaskRead(id) } catch {}
   updateProactiveBadge().catch(() => {})
-  openProactiveDialog({ item: it, autoExec: !!autoExec, onChanged: () => { renderProactive().catch(() => {}) } })
+  openProactiveDialog({
+    item: it,
+    autoExec: !!autoExec,
+    onChanged: () => { renderProactive().catch(() => {}) }
+  })
 }
 
 async function openItem(e) {

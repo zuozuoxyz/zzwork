@@ -35,7 +35,14 @@ const IMG_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp',
 const IMG_MAX_BYTES = 8 * 1024 * 1024
 const ATT_MAX = 30
 
+const postHooks = new Set()
+function onPost(cb) {
+  if (typeof cb !== 'function') return () => {}
+  postHooks.add(cb)
+  return () => { try { postHooks.delete(cb) } catch {} }
+}
 function post(payload) {
+  for (const cb of [...postHooks]) { try { cb(payload) } catch {} }
   const win = getWin && getWin()
   if (win && !win.isDestroyed()) win.webContents.send('zz:chat:event', payload)
 }
@@ -394,6 +401,13 @@ function cliProviderArgs(agent, target) {
       envVars: {
         ANTHROPIC_BASE_URL: base,
         ...(native ? { ANTHROPIC_API_KEY: target.apiKey } : { ANTHROPIC_AUTH_TOKEN: target.apiKey }),
+        // 自定义网关的模型名通过 env 下发，不用 --model：新版 Claude Code 会校验 --model 是否在其
+        // 已知模型列表中，自定义名称（如 DeepSeek-V4.1-Flash）会报 [claude-code:unrecognized_model]。
+        ANTHROPIC_MODEL: target.modelId,
+        ANTHROPIC_DEFAULT_FABLE_MODEL: target.modelId,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: target.modelId,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: target.modelId,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: target.modelId,
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
       }
     }
@@ -783,6 +797,24 @@ function shellUpsert(S, sessionId, patch) {
   return cur
 }
 
+// 应用重启后，上一进程启动的后台 shell 已经不存在；清掉持久化的 bgShells，避免 UI 一直显示「运行中」
+function clearStaleShells() {
+  const S = getStore()
+  try {
+    for (const t of S.listTasks()) {
+      let sessions = []
+      try { sessions = S.listSessions(t.id) || [] } catch {}
+      for (const sess of sessions) {
+        const meta = parseMeta(sess.meta)
+        if (!Array.isArray(meta.bgShells) || !meta.bgShells.length) continue
+        delete meta.bgShells
+        try { S.updateSession(sess.id, { meta: JSON.stringify(meta) }) } catch {}
+      }
+    }
+    shells.clear()
+  } catch {}
+}
+
 function stopShell(p) {
   const S = getStore()
   const sessionId = p && p.sessionId
@@ -832,7 +864,7 @@ async function send(p) {
   if (p.parentRunId && runs.has(p.parentRunId)) runs.get(p.parentRunId).childRunIds.add(runId)
 
   const depth = Number(p.depth) || 0
-  processRun({ runId, entry, task, session, agent, model, env, prompt: p.text || '', attachments: Array.isArray(p.attachments) ? p.attachments : [], depth }).catch((e) => {
+  processRun({ runId, entry, task, session, agent, model, env, prompt: p.text || '', attachments: Array.isArray(p.attachments) ? p.attachments : [], depth, onAsk: p.onAsk }).catch((e) => {
     post({ taskId: task.id, sessionId: session.id, runId, type: 'done', error: e.message })
     finishRun(runId, 'error', '')
   })
@@ -876,7 +908,7 @@ async function inject(p) {
   return { injected: true, messageId: mid }
 }
 
-async function processRun({ runId, entry, task, session, agent, model, env: envIn, prompt, attachments, depth = 0 }) {
+async function processRun({ runId, entry, task, session, agent, model, env: envIn, prompt, attachments, depth = 0, onAsk: onAskHook }) {
   const S = getStore()
   const post2 = (o) => post({ taskId: task.id, sessionId: session.id, runId, ...o })
   const env = envIn || taskEnv(S, task)
@@ -1553,6 +1585,10 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   if ((task.scope || 'long') === 'onboard') {
     extraParts.push('【新手指引安装约束】这是新手指引的自动安装流程，用户已开启自动放行，不希望被逐项询问。不要使用任何交互式提问/确认工具，也不要等待用户选择；遇到分支时按最稳妥、可回退的默认方案继续（如优先免 sudo、优先官方预编译包、无法判断时跳过非必需步骤）。确实必须由用户手动完成的步骤（如网页授权/PAT），写进最终回复的「需要你完成」清单后结束本轮。')
   }
+  // AI 总管：只做跨任务分发与汇总，通过本机编排接口操作
+  if ((task.scope || '') === 'orchestrator') {
+    try { extraParts.push(require('./orchestrator').prompt()) } catch {}
+  }
   const mem = await readMemory(task)
   if (mem) extraParts.push('【任务记忆】\n' + mem.slice(0, 2000))
   if (session.summary) extraParts.push('【会话摘要】\n' + session.summary)
@@ -1654,6 +1690,10 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   let cli = null
   try { cli = cliProviderArgs(agent, appModelTarget(S, task, session)) } catch {}
   agentMeta.modelName = (cli && cli.model) || ''
+  let cliEnvVars = cli && cli.envVars
+  if ((task.scope || '') === 'orchestrator') {
+    try { cliEnvVars = { ...(cliEnvVars || {}), ...require('./orchestrator').agentEnv(task) } } catch {}
+  }
   // 执行体回传的真实 token 用量（如 Claude Code 的 result 帧），跨 @@ASK 多轮累加
   let cliUsage = null
 
@@ -1671,7 +1711,7 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     runAgent({
       task, agent, env, prompt: promptText, meta, selection, systemExtra,
       attachments: useAtts ? (attachments || []) : [],
-      model: cli && cli.model, envVars: cli && cli.envVars, extraArgs: cli && cli.extraArgs,
+      model: cli && cli.model, envVars: cliEnvVars, extraArgs: cli && cli.extraArgs,
       onMeta: (k, v) => {
         meta[k] = v
         sessionMetaUpdate(S, session.id, { [k]: v })
@@ -1710,6 +1750,9 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
         const e = runs.get(runId)
         if (e) { if (!e.asks) e.asks = new Map(); e.asks.set(requestId, input || {}) }
         post2({ type: 'ask', requestId, input })
+        if (typeof onAskHook === 'function') {
+          try { onAskHook({ requestId, input }) } catch {}
+        }
       }
     }).then((runner) => {
       const entry = runs.get(runId)
@@ -1922,6 +1965,26 @@ function stop(runId) {
     for (const child of entry.childRunIds) {
       try { stop(child) } catch {}
     }
+    // 总管停止：级联停止它通过编排接口下发的所有子任务
+    try {
+      const S = getStore()
+      const t = S.getTask(entry.taskId)
+      if (t && t.scope === 'orchestrator') require('./orchestrator').stopChildren(t.id)
+    } catch {}
+    // 本回合启动的后台 shell 随回合停止，清掉记录，避免残留「后台 Shell 运行中」
+    try {
+      const S = getStore()
+      const m = shellMap(S, entry.sessionId)
+      let changed = false
+      for (const sh of [...m.values()]) {
+        if (sh && sh.runId === runId) {
+          m.delete(sh.id)
+          changed = true
+          post({ taskId: entry.taskId, sessionId: entry.sessionId, runId, type: 'shell', shell: { id: sh.id, removed: true } })
+        }
+      }
+      if (changed) shellPersist(S, entry.sessionId, m)
+    } catch {}
     try { getStore().updateRun(runId, { status: 'stopped', finished_at: new Date().toISOString() }) } catch {}
   }
   return true
@@ -2005,8 +2068,8 @@ async function autoSyncTaskInfo(taskId) {
   const S = getStore()
   const task = S.getTask(taskId)
   if (!task) return
-  // 看板短任务不需要自动同步任务简介/关键信息
-  if ((task.scope || 'long') === 'board') return
+  // 看板/主动任务不需要自动同步任务简介/关键信息
+  if ((task.scope || 'long') === 'board' || task.scope === 'proactive' || task.scope === 'orchestrator') return
   // 关键信息：执行体可能在回合中改写了 .zzwork/keyinfo.md
   try {
     const content = await readKeyInfo(task)
@@ -2029,6 +2092,9 @@ async function autoSyncTaskInfo(taskId) {
 
 async function maybeSummarize(taskId, sessionId) {
   const S = getStore()
+  // 总管的上下文靠 CLI 会话/完整消息维护，不需要每轮生成一张「会话摘要」辅助卡
+  const task = S.getTask(taskId)
+  if (task && task.scope === 'orchestrator') return
   const session = S.getSession(sessionId)
   if (!session) return
   const all = S.listMessages(taskId, sessionId).filter((m) => m.role && (m.kind || 'text') === 'text')
@@ -2057,8 +2123,8 @@ async function doRefreshBrief(taskId) {
   const S = getStore()
   const task = S.getTask(taskId)
   if (!task) return { ok: false, error: '任务不存在' }
-  // 看板是短期卡片任务，不需要「任务简介」：避免生成多余的辅助卡片与模型调用
-  if ((task.scope || 'long') === 'board') return { ok: false, error: '看板短任务不生成任务简介' }
+  // 看板/主动任务是短流程/内部任务，不需要「任务简介」：避免生成多余的辅助卡片与模型调用
+  if ((task.scope || 'long') === 'board' || task.scope === 'proactive' || task.scope === 'orchestrator') return { ok: false, error: '该类型任务不生成任务简介' }
   const isCode = task.type === 'code'
   const sessions = S.listSessions(taskId).filter((s) => s.kind !== 'ask')
   const summaries = sessions.filter((s) => s.summary).map((s) => `- ${s.title}${s.kind === 'subagent' ? '（子代理）' : ''}: ${s.summary}`)
@@ -2477,6 +2543,7 @@ module.exports = {
   },
   // 供 featuremap 等辅助服务复用（避免重复实现模型/事件逻辑）
   post,
+  onPost,
   auxStart,
   keyOf,
   modelLike,
@@ -2485,6 +2552,7 @@ module.exports = {
   autoNameBoardTask,
   register(ipcMain, winGetter) {
     getWin = winGetter
+    clearStaleShells()
     ipcMain.handle('zz:chat:init', (_e, p) => init(p.taskId, p.sessionId))
     ipcMain.handle('zz:chat:send', (_e, p) => send(p))
     ipcMain.handle('zz:chat:inject', (_e, p) => inject(p))

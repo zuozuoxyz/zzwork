@@ -1,6 +1,6 @@
 // 需求便签：工作区顶层记录 + 归类（新建/归入任务）+ 一键执行
 import { invoke, store, onChatEvent } from '../lib/api.js'
-import { state, emit, on } from '../lib/state.js'
+import { state, emit, on, isOrchestratorTask } from '../lib/state.js'
 import { $, esc, ic, taskIcon, debounce, refreshIcons } from '../lib/ui.js'
 import { reloadTasks } from '../lib/data.js'
 import { toast } from '../components/toast.js'
@@ -122,7 +122,7 @@ export async function updateInboxBadge() {
   const badge = $('#openInboxBadge')
   if (!btn || !badge) return
   const visible = new Set(state.tasks
-    .filter((t) => t.scope === 'board' || t.type === 'work' || t.type === 'code')
+    .filter((t) => (t.scope === 'board' || t.type === 'work' || t.type === 'code') && !isOrchestratorTask(t))
     .map((t) => t.id))
   await refreshUnreadMaps()
   await refreshAwaiting()
@@ -250,7 +250,7 @@ export async function renderInboxBoard() {
   await ensureOrder()
   await refreshUnreadMaps()
   await refreshAwaiting()
-  const tasks = state.tasks.filter((t) => t.scope === 'board' || t.type === 'work')
+  const tasks = state.tasks.filter((t) => (t.scope === 'board' || t.type === 'work') && !isOrchestratorTask(t))
   const done = tasks.filter((t) => t.status === 'done')
   const todo = applyOrder(tasks.filter((t) => t.status === 'todo'), 'todo')
   const open = applyOrder(tasks.filter((t) => t.status !== 'done' && t.status !== 'todo'), 'open')

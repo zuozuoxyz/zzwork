@@ -806,7 +806,7 @@ function mountOverlay({ left, top, width, height, value, multiline, onCommit }) 
   ta.addEventListener('keydown', (e) => {
     e.stopPropagation()
     if (e.key === 'Escape') { e.preventDefault(); cancel() }
-    else if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); commit() }
+    else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); commit() }
   })
   wrap.appendChild(ta)
   editor = ta

@@ -11,6 +11,7 @@ const { execFile } = require('child_process')
 const { getStore } = require('./store')
 const auth = require('./auth')
 const chat = require('./chat')
+const notifyWatch = require('./notifyWatch')
 
 // 每个信息源：id/name/skill/bin、whoami 探针命令，以及可供用户勾选的「获取信息」项（checks）。
 // 检查时只按用户勾选的项拼出只读侦察口径；未设置时默认全部（查询式信息源默认不勾选）。
@@ -76,6 +77,16 @@ const inflight = new Set()
 const connecting = new Set()
 // 正在执行（确认后由执行体跑方案）的待办，避免重复触发
 const executing = new Set()
+const execRuns = new Map()   // taskId -> runId，用于执行中「忽略」时中止回合
+
+// 两阶段检查：先粗筛候选，再为每个候选起独立隐藏任务/会话做深度核实。
+const MAX_CANDIDATES = 20
+const VERIFY_CONCURRENCY = 2
+const VERIFY_TIMEOUT_MS = Number(process.env.ZZWORK_PROACTIVE_VERIFY_MS) || 3 * 60 * 1000
+const verifyQueue = []
+const verifyingIds = new Set()
+const verifyAgain = new Set()
+let verifyActive = 0
 
 function parseMeta(s) {
   if (!s) return {}
@@ -267,7 +278,9 @@ function applyDecision(t, decision) {
   try {
     const sess = S.ensureSession(t.id)
     const msgs = S.listMessages(t.id, sess.id) || []
-    const userMsgs = msgs.filter((x) => x.role === 'user' && String(x.content || '').trim()).length
+    // 排除系统代发的提示词（逐点核实/执行），只有用户自己输入的追问才算「改后采纳」
+    const isProgPrompt = (s) => /^(你是主动任务的「逐点核实器」|现在执行这个主动待办|请帮我在本机完成「|【任务】)/.test(String(s || '').trim())
+    const userMsgs = msgs.filter((x) => x.role === 'user' && String(x.content || '').trim() && !isProgPrompt(String(x.content || ''))).length
     edited = userMsgs > 0 || (m.origTitle && t.name && t.name !== m.origTitle)
   } catch {}
   const dec = decision === 'adopt' ? (edited ? 'adopt_edited' : 'adopt') : 'ignore'
@@ -287,8 +300,43 @@ function decide(payload) {
   if (decision !== 'adopt' && decision !== 'ignore') throw new Error('未知决定：' + decision)
   const t = S.listTasks().find((x) => x.id === taskId)
   if (!t || t.scope !== 'proactive') throw new Error('待办不存在')
-  if (parseMeta(t.meta).proactiveRole !== 'item') throw new Error('不是待办项')
+  const m = parseMeta(t.meta)
+  if (m.proactiveRole !== 'item') throw new Error('不是待办项')
+  if (m.proactiveStage === 'dropped') throw new Error('该事项已核实为无需处理')
+  if (m.proactiveStage === 'verifying' || m.proactiveStage === 'candidate') throw new Error('该事项正在核实，请稍候')
+  // 执行中点忽略：先中止执行回合，再记录忽略，避免“已忽略但机器还在发消息”
+  if (decision === 'ignore' && executing.has(t.id)) {
+    const rid = execRuns.get(t.id)
+    if (rid) { try { chat.stop(rid) } catch {} }
+  }
   return applyDecision(t, decision)
+}
+
+// 用户在弹框里继续对话后，模型可能仍按核实格式回 JSON；解析出动作后回写方案，
+// 让顶部「执行动作」和列表卡片同步更新（不改变采纳/忽略决定）。
+function updatePlan(payload) {
+  const S = getStore()
+  const taskId = payload && payload.taskId
+  const t = S.listTasks().find((x) => x.id === taskId)
+  if (!t || t.scope !== 'proactive') throw new Error('待办不存在')
+  const m = parseMeta(t.meta)
+  if (m.proactiveRole !== 'item') throw new Error('不是待办项')
+  if (m.proactiveDecision === 'ignore' || m.proactiveStage === 'dropped' || t.status === 'done') throw new Error('该待办已结束')
+  const actions = normalizeSteps(payload && payload.actions)
+  if (!actions.length) throw new Error('动作列表为空')
+  const next = {
+    ...m,
+    actions,
+    steps: actions,
+    summary: String((payload && payload.summary) || m.summary || '').slice(0, 2000),
+    verify: String((payload && payload.verify) || m.verify || '').slice(0, 500),
+    evidence: String((payload && payload.evidence) || m.evidence || '').slice(0, 2000),
+    verifiedAt: Date.now(),
+    proactiveStage: 'ready'
+  }
+  delete next.verifyPending
+  try { S.updateTask(t.id, { meta: JSON.stringify(next) }) } catch {}
+  return { ok: true, actions }
 }
 
 // ---- 定期蒸馏 ----
@@ -377,6 +425,33 @@ function maybeTrain() {
   } catch {}
 }
 
+// 每天定时蒸馏一次偏好，不再依赖用户点「更新偏好」；时间戳持久化，重启后过期则补跑。
+const TRAIN_NEXT_KEY = 'proactive:trainNext'
+let trainTimer = null
+
+function scheduleDailyTraining(delay) {
+  if (process.env.ZZWORK_PROACTIVE_TRAIN_DISABLE === '1') return
+  if (trainTimer) return
+  let wait = delay
+  if (wait == null) {
+    const next = Number(settingGet(TRAIN_NEXT_KEY, '0')) || 0
+    wait = next ? Math.max(60 * 1000, next - Date.now()) : TRAIN_DAILY_MS
+  }
+  try { settingSet(TRAIN_NEXT_KEY, String(Date.now() + wait)) } catch {}
+  trainTimer = setTimeout(runDailyTraining, wait)
+  try { trainTimer.unref && trainTimer.unref() } catch {}
+}
+
+async function runDailyTraining() {
+  trainTimer = null
+  if (training.running) { scheduleDailyTraining(60 * 60 * 1000); return }
+  try { await trainPreferences({}) } catch {}
+  // 从本轮完成起再排 24 小时；不能读回刚触发的旧时间，否则 60 秒后又会跑一轮
+  const next = Date.now() + TRAIN_DAILY_MS
+  try { settingSet(TRAIN_NEXT_KEY, String(next)) } catch {}
+  scheduleDailyTraining(TRAIN_DAILY_MS)
+}
+
 function workRoot() {
   const S = getStore()
   return S.workdir || path.join(os.homedir(), 'zzwork-tasks')
@@ -458,7 +533,7 @@ function readEnvFile(file) {
   for (const line of s.split(/\r?\n/)) {
     const t = line.trim()
     if (!t || t.startsWith('#')) continue
-    const m = t.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/)
+    const m = t.match(/^(?:export\s+|\$env:)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/)
     if (!m) continue
     let v = m[2].trim()
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1)
@@ -474,7 +549,9 @@ function feishuEnv() {
   const home = os.homedir()
   const files = [
     path.join(home, '.magic_skills', 'lark', '.feishu_auth_env'),
-    path.join(home, '.magic_skills', '.feishu_auth_env')
+    path.join(home, '.magic_skills', 'lark', '.feishu_auth_env.ps1'),
+    path.join(home, '.magic_skills', '.feishu_auth_env'),
+    path.join(home, '.magic_skills', '.feishu_auth_env.ps1')
   ].filter((f) => { try { return fs.statSync(f).isFile() } catch { return false } })
   files.sort((a, b) => { try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs } catch { return 0 } })
   for (const f of files) {
@@ -500,9 +577,95 @@ function readGitlabAuth() {
   return { authed: false, identity: '' }
 }
 
+// ---- 飞书：先跑 lark-auth-check 的 check_auth.py 刷新 token/env，再读 env 做 whoami ----
+// 认证 skill 的 token 可能已过期，但本地 env 文件仍有旧值；直接 whoami 会误判为未认证。
+// check_auth.py 会向认证服务校验 device_id，成功时重写 .feishu_auth_env（新 token/app_id）。
+function larkAuthCheckScript() {
+  const home = os.homedir()
+  const roots = [
+    path.join(home, '.agents', 'skills'),
+    path.join(home, '.claude', 'skills'),
+    path.join(home, '.zzwork', 'skills')
+  ]
+  for (const root of roots) {
+    const dir = path.join(root, 'lark-auth-check')
+    const file = path.join(dir, 'scripts', 'check_auth.py')
+    try { if (fs.statSync(file).isFile()) return { file, dir } } catch {}
+  }
+  return null
+}
+
+// PATH 上的 python3 未必带 requests（例如 uv 安装的 3.10 可能没有，而系统 python3 有）。
+// 逐个尝试候选解释器；遇到 ModuleNotFoundError 就换下一个，并记住可用的那个。
+let pythonOkBin = ''
+function pythonBins() {
+  const home = os.homedir()
+  const list = process.platform === 'win32'
+    ? ['python', 'python3', 'py']
+    : ['python3', 'python', '/usr/bin/python3', '/usr/local/bin/python3', path.join(home, '.local/bin/python3')]
+  if (pythonOkBin) list.unshift(pythonOkBin)
+  return [...new Set(list)]
+}
+
+function runPython(script, args, cwd, extraEnv) {
+  const opt = {
+    cwd: cwd || path.dirname(script),
+    timeout: 25000, windowsHide: true, maxBuffer: 1024 * 1024,
+    env: { ...process.env, ...(extraEnv || {}) }
+  }
+  const bins = pythonBins()
+  const tryBin = (i) => new Promise((resolve) => {
+    if (i >= bins.length) return resolve({ ok: false, missing: true, stdout: '', stderr: 'python not found' })
+    execFile(bins[i], [script, ...args], opt, (err, stdout, stderr) => {
+      const out = String(stdout || '')
+      const errOut = String(stderr || '')
+      const moduleMissing = /ModuleNotFoundError|No module named/i.test(errOut + out)
+      if ((err && /ENOENT/.test(err.message || '')) || moduleMissing) return resolve(tryBin(i + 1))
+      if (/^\s*\{/.test(out.trim())) pythonOkBin = bins[i]
+      resolve({ ok: !err, stdout: out, stderr: errOut, bin: bins[i] })
+    })
+  })
+  return tryBin(0)
+}
+
+function feishuAuthProxyEnv() {
+  let p = ''
+  try { p = String(getStore().getSetting('net:proxy', '') || '').trim() } catch {}
+  if (!p) return null
+  const u = /^[a-z]+:\/\//i.test(p) ? p : 'http://' + p
+  return { HTTP_PROXY: u, HTTPS_PROXY: u, http_proxy: u, https_proxy: u }
+}
+
+// SUCCESS 缓存 60s：避免每次 UI 刷新都请求认证服务；NEED_AUTH 不缓存，连接后立即能重新判定。
+let feishuAuthCache = { at: 0, ok: false }
+async function ensureFeishuAuth(force) {
+  if (!force && feishuAuthCache.ok && Date.now() - feishuAuthCache.at < 60000) return { ok: true }
+  const skill = larkAuthCheckScript()
+  if (!skill) return { ok: true, skipped: '未安装 lark-auth-check' }
+  const r = await runPython(skill.file, ['--json-output'], skill.dir, feishuAuthProxyEnv())
+  if (r.missing) return { ok: true, skipped: '未找到 python' }
+  const j = extractJson(r.stdout)
+  if (!j || !j.status) return { ok: true, skipped: 'check_auth 无有效输出' }
+  if (j.status === 'SUCCESS') {
+    feishuAuthCache = { at: Date.now(), ok: true }
+    return { ok: true, envFile: j.env_file || '' }
+  }
+  if (j.status === 'NEED_AUTH') {
+    feishuAuthCache = { at: 0, ok: false }
+    return { ok: false, reason: '飞书认证已失效，请点「连接」重新认证', link: j.auth_link || '' }
+  }
+  // ERROR（网络/依赖等）：不阻断，回退到本地 env + whoami 判定
+  return { ok: true, skipped: j.error_message || 'check_auth 失败' }
+}
+function clearFeishuAuthCache() { feishuAuthCache = { at: 0, ok: false } }
+
 // 单个信息源的「安装 / 认证 / 当前用户」探测
-async function whoamiFor(src) {
-  // 飞书：把 skill 落盘的凭据环境注入子进程，使 whoami 反映真实登录态（否则恒为 not configured）。
+async function whoamiFor(src, opts = {}) {
+  // 飞书：先刷新认证（check_auth.py），再注入 skill 落盘的凭据环境做 whoami。
+  if (src.id === 'feishu') {
+    const gate = await ensureFeishuAuth(!!opts.refreshAuth)
+    if (!gate.ok) return { installed: true, authed: false, identity: '', reason: gate.reason }
+  }
   const extraEnv = src.id === 'feishu' ? feishuEnv() : null
   const r = await runCli(src.whoami.bin, src.whoami.args, extraEnv)
   if (r.missing) return { installed: false, authed: false, identity: '', reason: '未安装 ' + src.bin }
@@ -545,8 +708,8 @@ async function whoamiFor(src) {
   return { installed: true, authed: !!(email || name), identity: email || name, reason: (email || name) ? '' : 'meegle 未认证' }
 }
 
-async function probeSource(src) {
-  const base = await whoamiFor(src)
+async function probeSource(src, opts = {}) {
+  const base = await whoamiFor(src, opts)
   const appUser = appUserEmail()
   let connected = false
   let reason = base.reason
@@ -575,7 +738,9 @@ async function sources() {
     return {
       ...it,
       checks: checksOf(src, selectedChecks(src)),
-      lastCheckedAt: win.last, scanSince: win.since, scanFirst: win.first, scanLabel: scanLabel(win)
+      lastCheckedAt: win.last, scanSince: win.since, scanFirst: win.first, scanLabel: scanLabel(win),
+      realtime: it.id === 'feishu' ? feishuRealtimeStatus() : null,
+      auto: autoCheckStatus()
     }
   })
 }
@@ -583,17 +748,34 @@ async function sources() {
 function items() {
   const S = getStore()
   return S.listTasks()
-    .filter((t) => t.scope === 'proactive' && parseMeta(t.meta).proactiveRole === 'item')
-    .sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))
+    .filter((t) => {
+      if (t.scope !== 'proactive') return false
+      return parseMeta(t.meta).proactiveRole === 'item'
+    })
     .map((t) => {
       const m = parseMeta(t.meta)
+      const steps = Array.isArray(m.actions) && m.actions.length ? m.actions : (Array.isArray(m.steps) ? m.steps : [])
+      const stage = m.proactiveStage || 'ready'
+      const decision = m.proactiveDecision || ''
+      const done = t.status === 'done' || !!m.proactiveDone
+      // 三个页签：忽略（用户忽略/自动判定无需处理）、已完成、进行中（含核实中、已采纳待执行）
+      const bucket = (decision === 'ignore' || stage === 'dropped') ? 'ignored' : done ? 'done' : 'active'
       return {
         id: t.id, name: t.name, source: m.source || '', summary: m.summary || '',
-        steps: Array.isArray(m.steps) ? m.steps : [], verify: m.verify || '',
+        steps,
+        verify: m.verify || m.evidence || '',
         status: t.status, externalId: m.externalId || '', createdAt: t.created_at,
-        decision: m.proactiveDecision || ''
+        decision, stage, bucket, verifyPending: !!m.verifyPending,
+        judged: !!m.verifiedAt,
+        dropReason: m.dropReason || '', doneAt: m.doneAt || 0, doneResult: m.doneResult || '',
+        executeError: m.executeError || '', executing: !!m.executing || executing.has(t.id),
+        topicKey: m.topicKey || '', attachCount: Number(m.attachCount) || 0,
+        updatedAt: t.updated_at || t.created_at || ''
       }
     })
+    // 核实失败且没有任何可展示动作的旧候选继续隐藏，避免把错误堆进「进行中」
+    .filter((x) => x.bucket !== 'active' || x.stage === 'ready' || x.stage === 'verifying' || x.stage === 'candidate' || x.decision || (x.steps && x.steps.length))
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
 }
 
 // 让某任务显示「红点（未读）」：复用 ui:taskReplyAt / ui:taskRead 机制
@@ -636,9 +818,10 @@ function ingest(payload) {
       const m = parseMeta(existing.meta)
       // 重新出现（有更新）：清掉上次的采纳/忽略结论，恢复「待确认」并点亮红点；
       // origTitle 记原始标题，供采纳时判断用户是否改过；steps/verify 随数据刷新。
-      const nextMeta = { ...m, summary, raw: (it && it.raw) || m.raw || null, origTitle: title, needsConfirm: true, steps, verify }
+      const nextMeta = { ...m, summary, raw: (it && it.raw) || m.raw || null, origTitle: title, needsConfirm: true, steps, actions: steps, verify, proactiveStage: 'ready' }
       delete nextMeta.proactiveDecision
       delete nextMeta.decidedAt
+      delete nextMeta.proactiveDropped
       try {
         S.updateTask(existing.id, { name: title, meta: JSON.stringify(nextMeta) })
       } catch {}
@@ -650,7 +833,10 @@ function ingest(payload) {
       try {
         task = S.createTask({
           name: title, type: 'proactive', scope: 'proactive', status: 'todo', path: target,
-          meta: { proactiveRole: 'item', source: sourceId, externalId, summary, raw: (it && it.raw) || null, needsConfirm: true, origTitle: title, steps, verify }
+          meta: {
+            proactiveRole: 'item', source: sourceId, externalId, summary, raw: (it && it.raw) || null,
+            needsConfirm: true, origTitle: title, steps, actions: steps, verify, proactiveStage: 'ready'
+          }
         })
       } catch (e) {
         continue
@@ -698,7 +884,7 @@ function ensureConnector(S, src) {
 
 // 各信息源的认证前置与取当前用户的命令（供检查/连接提示词复用）。
 function authHintOf(src) {
-  if (src.id === 'feishu') return '飞书需先经 lark-auth-check 并加载 ~/.magic_skills/lark/.feishu_auth_env（旧版在 ~/.magic_skills/.feishu_auth_env）'
+  if (src.id === 'feishu') return '飞书需先运行 lark-auth-check 的 scripts/check_auth.py（会校验并刷新 token，重写 ~/.magic_skills/lark/.feishu_auth_env；旧版在 ~/.magic_skills/.feishu_auth_env），再加载该 env 文件'
   if (src.id === 'gitlab') return 'GitLab 需先运行 gitlab-cli 的 scripts/check_auth.py 并 source ~/.magic_skills/gitlab/.gitlab_auth_env'
   return ''
 }
@@ -753,7 +939,15 @@ function connectStart(payload) {
   connecting.add(src.id)
   const run = chat.send({
     taskId, sessionId, text: connectPrompt(src, appUser),
-    onFinish: () => { connecting.delete(src.id) }
+    onFinish: () => {
+      connecting.delete(src.id)
+      // 认证完成/失败后清掉飞书探针缓存，下次 sources()/检查立刻重新跑 check_auth.py
+      if (src.id === 'feishu') {
+        clearFeishuAuthCache()
+        rtSelfId = ''
+        ensureFeishuRealtime()
+      }
+    }
   })
   return run.then((r) => ({ sourceId: src.id, taskId, sessionId, runId: r && r.runId }))
 }
@@ -762,22 +956,24 @@ function connectStart(payload) {
 function connectCancel(payload) {
   const sourceId = payload && payload.sourceId
   if (sourceId) connecting.delete(sourceId)
+  if (sourceId === 'feishu') clearFeishuAuthCache()
   if (payload && payload.runId) { try { chat.stop(payload.runId) } catch {} }
   return { ok: true }
 }
 
 // 执行回合提示词：确认后由执行体（可写操作）按方案真正做完，最后输出机器可读结论。
 function executionPrompt(t, m) {
-  const steps = Array.isArray(m.steps) && m.steps.length
-    ? m.steps.map((s, i) => `${i + 1}. ${s}`).join('\n')
-    : '（无预设方案；请以本会话中已讨论确认的方案为准，没有则先给出方案再执行。）'
+  const actions = (Array.isArray(m.actions) && m.actions.length ? m.actions : (Array.isArray(m.steps) ? m.steps : []))
+  const steps = actions.length
+    ? actions.map((s, i) => `${i + 1}. ${s}`).join('\n')
+    : '（无预设动作；请以本会话中已核实并确认的方案为准。）'
   return `现在执行这个主动待办，使用对应 skill（经其 CLI）真正完成它；本轮允许写操作（发送消息、评论、修改/流转、开通权限等）。\n` +
     `待办：${t.name}\n来源：${m.source || ''}\n` +
     (m.summary ? `背景：${m.summary}\n` : '') +
-    (m.verify ? `已核实：${m.verify}\n` : '') +
-    `建议方案：\n${steps}\n\n` +
+    (m.verify ? `核实依据：${m.verify}\n` : '') +
+    `执行动作（逐条执行）：\n${steps}\n\n` +
     `要求：\n` +
-    `- 按清晰步骤执行；缺少必要信息时先问我，不要臆造；\n` +
+    `- 严格按上面的动作执行；缺少必要信息时先问我，不要臆造；\n` +
     `- 全部完成后，把最终结果单独作为最后一行输出机器可读标记：@@PROACTIVE_DONE: ok <不超过 80 字的简要结果>\n` +
     `- 确实无法完成时，最后一行输出：@@PROACTIVE_DONE: fail <不超过 80 字的原因>`
 }
@@ -801,31 +997,671 @@ function execute(payload) {
   if (!t || t.scope !== 'proactive') return Promise.reject(new Error('待办不存在'))
   const m = parseMeta(t.meta)
   if (m.proactiveRole !== 'item') return Promise.reject(new Error('不是待办项'))
+  if (m.proactiveStage === 'dropped') return Promise.reject(new Error('该事项已核实为无需处理'))
+  if (m.proactiveStage === 'verifying' || m.proactiveStage === 'candidate') return Promise.reject(new Error('该事项正在核实，请稍候'))
   if (executing.has(t.id)) return Promise.reject(new Error('该待办正在执行中'))
   applyDecision(t, 'adopt')
   const session = S.ensureSession(t.id)
   executing.add(t.id)
+  try {
+    const fresh = S.getTask(t.id) || t
+    const fm = parseMeta(fresh.meta)
+    S.updateTask(t.id, { meta: JSON.stringify({ ...fm, executing: true, executeStartedAt: Date.now() }) })
+  } catch {}
   const run = chat.send({
     taskId: t.id, sessionId: session.id, text: executionPrompt(t, m),
     onFinish: ({ status }) => {
       executing.delete(t.id)
-      if (status !== 'done') return
+      execRuns.delete(t.id)
       try {
         const msgs = S.listMessages(t.id, session.id) || []
         const last = [...msgs].reverse().find((x) => x.role === 'assistant' && String(x.content || '').trim() && x.kind !== 'aux')
         const dm = last ? parseDoneMarker(String(last.content)) : null
-        if (dm && dm.ok) {
+        const cur = S.listTasks().find((x) => x.id === t.id) || t
+        const cm = parseMeta(cur.meta)
+        delete cm.executing
+        delete cm.executeStartedAt
+        // 明确 fail 或回合本身失败：留在「进行中」，记录原因；其余成功收尾即算完成
+        if (status !== 'done' || (dm && !dm.ok)) {
+          const reason = dm && !dm.ok ? dm.detail : (status !== 'done' ? '执行回合未完成' : '')
+          S.updateTask(t.id, { meta: JSON.stringify({ ...cm, executeError: reason || '执行失败', lastExecAt: Date.now() }) })
+          return
+        }
+        const nextDone = { ...cm, proactiveDone: true, doneAt: Date.now(), doneResult: (dm && dm.detail) || '' }
+        delete nextDone.executeError
+        S.updateTask(t.id, { status: 'done', meta: JSON.stringify(nextDone) })
+      } catch (e) {
+        // 收尾异常也要清掉 executing，避免界面永远停在「执行中」
+        try {
           const cur = S.listTasks().find((x) => x.id === t.id) || t
           const cm = parseMeta(cur.meta)
-          S.updateTask(t.id, { status: 'done', meta: JSON.stringify({ ...cm, proactiveDone: true, doneAt: Date.now(), doneResult: dm.detail || '' }) })
-        }
-      } catch {}
+          delete cm.executing
+          delete cm.executeStartedAt
+          S.updateTask(t.id, { meta: JSON.stringify({ ...cm, executeError: '执行收尾失败：' + ((e && e.message) || e) }) })
+        } catch {}
+      }
+      // 执行完成/失败后刷新主动任务列表上的「执行中」状态
+      try { emitCheck({ phase: 'exec-done', taskId: t.id }) } catch {}
     }
   })
+  if (run && typeof run.then === 'function') {
+    run.then((r) => { if (r && r.runId) execRuns.set(t.id, r.runId) }).catch(() => {})
+  }
   return run.then((r) => ({ taskId: t.id, sessionId: session.id, runId: r && r.runId }))
 }
 
-function pollPrompt(src, sel, win) {
+// ---- 两阶段检查：候选落库 + 逐点后台核实 ----
+function normalizeCandidate(it) {
+  const o = it && typeof it === 'object' ? it : {}
+  const externalId = String(o.externalId || o.id || '').trim()
+  if (!externalId) return null
+  return {
+    externalId,
+    title: String(o.title || o.summary || externalId).trim().slice(0, 80) || externalId,
+    summary: String(o.summary || o.hint || '').slice(0, 2000),
+    hint: String(o.hint || '').slice(0, 500),
+    refs: o.refs != null ? o.refs : (o.raw != null ? o.raw : null),
+    // 同一会话/工单/话题的稳定标识：新消息不再新建待办，而是接回原任务继续核实
+    topicKey: String(o.topicKey || o.topic_key || '').trim()
+  }
+}
+
+// 粗筛结果落成隐藏候选任务；user 已决定的旧项不自动翻回。
+// 飞书统一用 chat + thread（无 thread 用首条消息）做话题键，保证实时监听和 30 分钟粗筛
+// 对同一条会话算出同一个值，不依赖模型自由发挥的 topicKey。
+function canonicalTopicKey(src, c) {
+  if (src.id === 'feishu' && c.refs && typeof c.refs === 'object') {
+    const chat = String(c.refs.chatId || c.refs.chat_id || '')
+    if (chat) {
+      const isP2p = String(c.refs.chatType || c.refs.chat_type || '') === 'p2p'
+      const thread = String(c.refs.threadId || c.refs.thread_id || c.refs.rootId || c.refs.root_id || '')
+      const mid = String(c.refs.messageId || c.refs.message_id || '')
+      return 'feishu:' + chat + (isP2p ? '' : thread ? ':thread:' + thread : mid ? ':msg:' + mid : '')
+    }
+  }
+  return c.topicKey || ''
+}
+
+function upsertCandidate(S, src, it, agentId) {
+  const c = normalizeCandidate(it)
+  if (!c) return null
+  c.topicKey = canonicalTopicKey(src, c)
+  // 飞书：实时监听和 30 分钟粗筛可能用不同的 externalId 描述同一条消息，
+  // 用 refs.messageId 再兜一层去重，避免同一个 @ 反复出现。
+  if (src.id === 'feishu' && c.refs) {
+    const mid = String(c.refs.messageId || c.refs.message_id || '')
+    if (mid) {
+      const dup = S.listTasks().find((t) => {
+        if (t.scope !== 'proactive') return false
+        const m = parseMeta(t.meta)
+        if (m.proactiveRole !== 'item' || m.source !== 'feishu' || !m.refs) return false
+        return String(m.refs.messageId || m.refs.message_id || '') === mid
+      })
+      if (dup) return { taskId: dup.id, skipped: true }
+    }
+  }
+  const existing = findItemTask(S, src.id, c.externalId)
+  if (existing) {
+    const m = parseMeta(existing.meta)
+    if (m.proactiveDecision || existing.status === 'done') return { taskId: existing.id, skipped: true }
+    const nextMeta = {
+      ...m, summary: c.summary || c.hint || m.summary || '', hint: c.hint, refs: c.refs,
+      candidateAt: Date.now(), needsConfirm: false, origTitle: c.title,
+      topicKey: c.topicKey || m.topicKey || ''
+    }
+    if (!m.proactiveStage || m.proactiveStage === 'ready') {
+      // 已展示的动作先保留，后台核实完成后再覆盖/隐藏
+      nextMeta.proactiveStage = 'ready'
+      nextMeta.verifyPending = true
+    } else {
+      nextMeta.proactiveStage = 'verifying'
+      delete nextMeta.verifyPending
+    }
+    try { S.updateTask(existing.id, { name: c.title || existing.name, meta: JSON.stringify(nextMeta) }) } catch {}
+    return { taskId: existing.id, updated: true }
+  }
+  // 同一话题的新内容不新建待办：接回原来的活动任务，沿用同一会话继续核实。
+  if (c.topicKey) {
+    const topicTask = S.listTasks().find((t) => {
+      if (t.scope !== 'proactive') return false
+      const m = parseMeta(t.meta)
+      if (m.proactiveRole !== 'item' || m.source !== src.id) return false
+      if ((m.topicKey || '') !== c.topicKey) return false
+      return true
+    })
+    if (topicTask) {
+      const tm = parseMeta(topicTask.meta)
+      if (tm.proactiveDecision || topicTask.status === 'done' || tm.proactiveStage === 'dropped') {
+        return { taskId: topicTask.id, skipped: true }
+      }
+      const next = {
+        ...tm,
+        // 会话里保留完整上下文；这里用最新一条线索，核实器会在同一会话里继续往下判断
+        summary: c.summary || c.hint || tm.summary || '',
+        hint: c.hint || tm.hint || '',
+        refs: c.refs || tm.refs,
+        candidateAt: Date.now(),
+        topicKey: c.topicKey,
+        attachCount: (Number(tm.attachCount) || 0) + 1,
+        lastAttachAt: Date.now(),
+        needsConfirm: false
+      }
+      if (!tm.proactiveStage || tm.proactiveStage === 'ready') {
+        next.proactiveStage = 'ready'
+        next.verifyPending = true
+      } else {
+        next.proactiveStage = 'verifying'
+        delete next.verifyPending
+      }
+      try { S.updateTask(topicTask.id, { meta: JSON.stringify(next) }) } catch {}
+      return { taskId: topicTask.id, updated: true, attached: true }
+    }
+  }
+  const target = path.join(proactiveDir(), src.id, slug(c.externalId))
+  let task
+  try {
+    task = S.createTask({
+      name: c.title, type: 'proactive', scope: 'proactive', status: 'todo', path: target,
+      agentId: agentId || undefined,
+      meta: {
+        proactiveRole: 'item', source: src.id, externalId: c.externalId,
+        summary: c.summary || c.hint || '', hint: c.hint, refs: c.refs, origTitle: c.title,
+        topicKey: c.topicKey || '', needsConfirm: false, proactiveStage: 'verifying', candidateAt: Date.now()
+      }
+    })
+  } catch { return null }
+  try { fs.mkdirSync(target, { recursive: true }) } catch {}
+  return { taskId: task && task.id, created: true }
+}
+
+function verifyPrompt(src, task, m) {
+  const me = appUserEmail() || '当前用户'
+  const hint = authHintOf(src)
+  const refs = m.refs != null ? String(JSON.stringify(m.refs)).slice(0, 2000) : ''
+  return `你是主动任务的「逐点核实器」。判断这个候选事项是否真的需要我（${me}）本人处理；只做只读核实，严禁任何写操作（不发送消息、不评论、不修改/流转）。\n` +
+    (hint ? `认证：${hint}\n` : '') +
+    `来源：${src.name}（skill: ${src.skill}）\n` +
+    `候选：${task.name}\n` +
+    (m.summary ? `初始线索：${m.summary}\n` : '') +
+    (m.hint ? `分类提示：${m.hint}\n` : '') +
+    (refs ? `候选引用：${refs}\n` : '') +
+    `请用 ${src.skill} skill（经其 CLI）拉取该事项的完整上下文（消息线程/群成员/工单详情/评论/当前状态等），核实：\n` +
+    `1) 是否已经解决、已由他人处理、或只是通知/噪音？\n` +
+    `2) 是否确实需要我本人操作（回复/评审/流转/开通权限等）？\n` +
+    `3) 若需要，收集执行所需的全部信息（回给谁、在哪个会话/工单、具体内容、必要参数）。\n` +
+    `只输出一个 JSON 对象（放在代码块中，不要其它文字）：\n` +
+    `{"decision":"drop"|"action","reason":"不超过120字，为什么","evidence":"一句话说明你核实了哪些信息","actions":["动作1","动作2"]}\n` +
+    `要求：\n` +
+    `- decision=drop 时 actions 为空数组；\n` +
+    `- decision=action 时 actions 为 2~6 条**可直接执行的动作**（每条以动词开头：回复/评论/流转/开通/创建…，写清对象和内容），不要写分析、原因或“先确认”；\n` +
+    `- 动作要基于你实际拉取到的数据；缺信息时不要编造，把需要补充的信息写进 evidence/reason。`
+}
+
+function parseVerifyJson(text) {
+  const s = String(text || '')
+  const a = s.indexOf('{'), b = s.lastIndexOf('}')
+  if (a >= 0 && b > a) { try { return JSON.parse(s.slice(a, b + 1)) } catch {} }
+  return null
+}
+
+function updateVerifyResult(taskId, decision, data, err) {
+  const S = getStore()
+  const t = S.getTask(taskId)
+  if (!t) return
+  const m = parseMeta(t.meta)
+  // 核实期间用户已处理/忽略/完成：不再覆盖
+  if (t.status === 'done' || m.proactiveDecision) return
+  if (decision === 'drop') {
+    const next = {
+      ...m, proactiveStage: 'dropped', proactiveDropped: true, needsConfirm: false,
+      dropReason: String((data && (data.reason || data.evidence)) || '').slice(0, 500), verifiedAt: Date.now()
+    }
+    delete next.verifyPending
+    try { S.updateTask(t.id, { meta: JSON.stringify(next) }) } catch {}
+    clearTaskUnread(t.id)
+    emitCheck({ phase: 'verify-done', sourceId: m.source || '', taskId: t.id, name: t.name, decision: 'drop' })
+    return
+  }
+  if (decision === 'action') {
+    const actions = normalizeSteps(data && data.actions)
+    const prev = normalizeSteps(Array.isArray(m.actions) && m.actions.length ? m.actions : m.steps)
+    // 定时复查时动作没变就不重新点亮红点；有新数据导致动作变化才提醒用户
+    const changed = JSON.stringify(prev) !== JSON.stringify(actions)
+    const next = {
+      ...m, proactiveStage: 'ready', needsConfirm: true, origTitle: t.name,
+      summary: String((data && data.reason) || m.summary || '').slice(0, 2000),
+      verify: String((data && data.evidence) || '').slice(0, 500),
+      evidence: String((data && data.evidence) || '').slice(0, 2000),
+      steps: actions, actions, verifiedAt: Date.now()
+    }
+    if (changed) next.changedAt = Date.now()
+    delete next.verifyPending
+    delete next.proactiveDecision
+    delete next.decidedAt
+    delete next.proactiveDropped
+    try { S.updateTask(t.id, { meta: JSON.stringify(next) }) } catch {}
+    if (changed) markUnread(t.id)
+    emitCheck({ phase: 'verify-done', sourceId: m.source || '', taskId: t.id, name: t.name, decision: 'action', changed })
+    return
+  }
+  // 解析失败/超时/出错：新候选保持隐藏；已在展示的旧动作保留
+  const keepReady = m.proactiveStage === 'ready' || (Array.isArray(m.actions) && m.actions.length)
+  const next = {
+    ...m, proactiveStage: keepReady ? 'ready' : 'error',
+    verifyError: String(err || '核实失败').slice(0, 500), verifiedAt: Date.now()
+  }
+  delete next.verifyPending
+  try { S.updateTask(t.id, { meta: JSON.stringify(next) }) } catch {}
+  emitCheck({ phase: 'verify-done', sourceId: m.source || '', taskId: t.id, name: t.name, decision: 'error', error: next.verifyError })
+}
+
+async function verifyCandidate(taskId) {
+  const S = getStore()
+  const t = S.getTask(taskId)
+  if (!t) return
+  const m = parseMeta(t.meta)
+  if (m.proactiveRole !== 'item' || m.proactiveDecision || t.status === 'done') return
+  const src = SOURCES.find((s) => s.id === m.source)
+  if (!src) return
+  const session = S.ensureSession(t.id)
+  emitCheck({ phase: 'verify-start', sourceId: src.id, taskId: t.id, name: t.name })
+  let runId = ''
+  const round = await new Promise((resolve) => {
+    let settled = false
+    let timedOut = false
+    let sendErr = ''
+    let timer = null
+    const finish = (v) => { if (!settled) { settled = true; if (timer) { clearTimeout(timer); timer = null } resolve(v) } }
+    timer = setTimeout(() => {
+      timedOut = true
+      finish({ timeout: true })
+      try { if (runId) chat.stop(runId) } catch {}
+    }, VERIFY_TIMEOUT_MS)
+    try {
+      const p = chat.send({
+        taskId: t.id, sessionId: session.id, text: verifyPrompt(src, t, m),
+        onFinish: ({ status }) => {
+          if (status !== 'done') return finish({ ok: false })
+          try {
+            const msgs = S.listMessages(t.id, session.id) || []
+            const last = [...msgs].reverse().find((x) => x.role === 'assistant' && String(x.content || '').trim() && x.kind !== 'aux')
+            finish({ ok: true, text: last ? String(last.content) : '' })
+          } catch { finish({ ok: true, text: '' }) }
+        }
+      })
+      if (p && typeof p.then === 'function') {
+        p.then((r) => { runId = r && r.runId; if (timedOut && runId) { try { chat.stop(runId) } catch {} } }).catch(() => {})
+      } else if (p && p.runId) runId = p.runId
+    } catch (e) { sendErr = (e && e.message) || String(e); finish({ ok: false, error: sendErr }) }
+  })
+  if (round.timeout) { updateVerifyResult(t.id, 'error', null, '核实超时已中止'); return }
+  if (!round.ok) {
+    let detail = round.error || ''
+    try {
+      const rs = S.listRuns(t.id) || []
+      const last = rs.length ? rs[rs.length - 1] : null
+      if (last && last.error) detail = String(last.error)
+    } catch {}
+    updateVerifyResult(t.id, 'error', null, '核实回合失败' + (detail ? '：' + detail : ''))
+    return
+  }
+  const j = parseVerifyJson(round.text)
+  if (!j) { updateVerifyResult(t.id, 'error', null, '核实结果不是有效 JSON'); return }
+  const decision = String(j.decision || '').toLowerCase()
+  if (decision === 'drop' || decision === 'no_action' || decision === 'noaction') return updateVerifyResult(t.id, 'drop', j)
+  if (decision === 'action' || decision === 'need_action' || decision === 'needaction') return updateVerifyResult(t.id, 'action', j)
+  updateVerifyResult(t.id, 'error', null, '未知核实结论：' + decision)
+}
+
+function enqueueVerify(taskId) {
+  if (!taskId) return false
+  // 同一待办正在核实：记一笔，等本轮结束再补一轮，避免新 attach 的内容被吞掉
+  if (verifyingIds.has(taskId)) { verifyAgain.add(taskId); return false }
+  verifyingIds.add(taskId)
+  verifyQueue.push(taskId)
+  pumpVerify()
+  return true
+}
+function pumpVerify() {
+  while (verifyActive < VERIFY_CONCURRENCY && verifyQueue.length) {
+    const id = verifyQueue.shift()
+    verifyActive++
+    verifyCandidate(id)
+      .catch(() => {})
+      .finally(() => {
+        verifyActive--
+        verifyingIds.delete(id)
+        if (verifyAgain.delete(id)) enqueueVerify(id)
+        pumpVerify()
+      })
+  }
+}
+function resumeVerifications() {
+  const S = getStore()
+  for (const t of S.listTasks()) {
+    if (t.scope !== 'proactive') continue
+    const m = parseMeta(t.meta)
+    if (m.proactiveRole === 'item' && (m.proactiveStage === 'verifying' || m.verifyPending)) {
+      try { enqueueVerify(t.id) } catch {}
+    }
+  }
+}
+
+// 上次进程在执行中退出：清掉持久化的 executing 标记，前端改为「执行失败/可重试」
+function recoverStaleExecuting() {
+  const S = getStore()
+  for (const t of S.listTasks()) {
+    if (t.scope !== 'proactive') continue
+    const m = parseMeta(t.meta)
+    if (m.proactiveRole !== 'item' || !m.executing) continue
+    const next = { ...m, executeError: '上次执行被中断，可点「重试执行」', lastExecAt: Date.now() }
+    delete next.executing
+    delete next.executeStartedAt
+    delete next.proactiveDone
+    try { S.updateTask(t.id, { meta: JSON.stringify(next) }) } catch {}
+  }
+}
+
+// 每次粗筛拉完数据后，对仍然「进行中」的旧待办做一次复核：
+// 新数据可能让原方案已失效/已被别人处理/动作需要调整。动作没变不会重新点亮红点。
+const REVERIFY_MIN_MS = 10 * 60 * 1000
+const MAX_REVERIFY = 10
+function reverifyActiveItems(srcId) {
+  const S = getStore()
+  const now = Date.now()
+  let n = 0
+  const candidates = S.listTasks()
+    .filter((t) => {
+      if (t.scope !== 'proactive') return false
+      const m = parseMeta(t.meta)
+      if (m.proactiveRole !== 'item' || m.source !== srcId) return false
+      if (m.proactiveDecision || t.status === 'done' || m.proactiveStage === 'dropped') return false
+      // 正在核实/已排队的不重复入队
+      if (m.verifyPending || m.proactiveStage === 'verifying' || m.proactiveStage === 'candidate') return false
+      // 只复核真正经过核实流程的旧项；刚核实过的不重复打模型
+      if (!m.verifiedAt) return false
+      if (now - Number(m.verifiedAt) < REVERIFY_MIN_MS) return false
+      return true
+    })
+    .sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))
+  for (const t of candidates) {
+    if (n >= MAX_REVERIFY) break
+    if (enqueueVerify(t.id)) n++
+  }
+  return n
+}
+
+// ---- 飞书实时 @：event consume 只支持 bot/租户 token，当前 SSO 只有 user token；
+// 因此用 +messages-search --is-at-me 每 30s 轮询新消息。命中后不直接展示，
+// 仍走两阶段（候选 → 逐点核实 → 只有需要动作的才出现）。
+let rtTimer = null
+let rtInFlight = false
+let rtSelfId = ''
+let rtStatus = { ok: null, message: '未启动', at: 0 }
+let rtBackoffMs = 0
+let rtTriggerTimer = null
+let rtLastTriggerAt = 0
+// 搜索消息接口限流 100 次/分钟（应用+租户维度）；默认每分钟拉一次，另加随机抖动避免多客户端同一秒扎堆。
+const RT_INTERVAL = Math.max(10000, Number(process.env.ZZWORK_PROACTIVE_RT_MS) || 60000)
+const RT_JITTER_MS = 8000
+// 通知触发也要限速：飞书普通消息也会弹通知，不能每条都打一次搜索接口。
+const RT_TRIGGER_COOLDOWN_MS = 15000
+// 搜索按消息创建时间过滤，索引可能延迟：每次向前多扫 60 秒，靠 message_id 去重。
+const RT_OVERLAP_MS = 60000
+
+// 全量自动检查：每 30 分钟把已连接、已勾选的信息源粗筛一遍，发现候选后仍走逐点核实。
+// 时间戳持久化：应用重启后若已过期，1 分钟内补跑；从未跑过则等一个完整周期，避免一启动就做 30 天首扫。
+const AUTO_CHECK_MS = Math.max(5 * 60 * 1000, Number(process.env.ZZWORK_PROACTIVE_AUTO_MS) || 30 * 60 * 1000)
+const AUTO_LAST_KEY = 'proactive:lastAutoCheck'
+const AUTO_NEXT_KEY = 'proactive:autoNext'
+let autoTimer = null
+let autoRunning = false
+let autoNextAt = 0
+let autoLastAt = 0
+
+function autoCheckStatus() {
+  return {
+    enabled: process.env.ZZWORK_PROACTIVE_AUTO_DISABLE !== '1',
+    intervalMs: AUTO_CHECK_MS,
+    lastAt: autoLastAt,
+    nextAt: autoNextAt,
+    running: autoRunning
+  }
+}
+
+function scheduleAutoCheck(delay) {
+  if (process.env.ZZWORK_PROACTIVE_AUTO_DISABLE === '1') return
+  if (autoTimer) return
+  let wait = delay
+  if (wait == null) {
+    const now = Date.now()
+    const S = getStore()
+    const last = Number(S.getSetting(AUTO_LAST_KEY, '') || 0) || 0
+    autoLastAt = last
+    if (last) {
+      wait = Math.min(AUTO_CHECK_MS, Math.max(60 * 1000, AUTO_CHECK_MS - (now - last)))
+    } else {
+      // 还没跑过：把“下一次”持久化，频繁重启也不会把 30 分钟周期一直往后推
+      const storedNext = Number(S.getSetting(AUTO_NEXT_KEY, '') || 0) || 0
+      wait = storedNext ? Math.max(60 * 1000, storedNext - now) : AUTO_CHECK_MS
+    }
+  }
+  autoNextAt = Date.now() + wait
+  try { getStore().setSetting(AUTO_NEXT_KEY, String(autoNextAt)) } catch {}
+  autoTimer = setTimeout(runAutoCheck, wait)
+  try { autoTimer.unref && autoTimer.unref() } catch {}
+}
+
+async function runAutoCheck() {
+  autoTimer = null
+  autoNextAt = 0
+  if (process.env.ZZWORK_PROACTIVE_AUTO_DISABLE === '1') return
+  if (autoRunning) { scheduleAutoCheck(5 * 60 * 1000); return }
+  // 用户手动检查还没跑完：5 分钟后再试，避免同一时间堆两轮模型侦察
+  if (inflight.size) { scheduleAutoCheck(5 * 60 * 1000); return }
+  try { getStore().setSetting(AUTO_NEXT_KEY, '') } catch {}
+  autoRunning = true
+  try {
+    await check({ auto: true })
+  } catch {}
+  finally {
+    autoRunning = false
+    autoLastAt = Date.now()
+    try { getStore().setSetting(AUTO_LAST_KEY, String(autoLastAt)) } catch {}
+    scheduleAutoCheck()
+  }
+}
+
+function feishuRealtimeStatus() {
+  return { ...rtStatus, intervalMs: RT_INTERVAL, trigger: notifyWatch.status() }
+}
+
+// 飞书桌面通知只是一根“该去查一下”的引线：不读通知内容，立刻跑一遍官方搜索接口。
+function triggerFeishuRealtime() {
+  if (process.env.ZZWORK_PROACTIVE_NOTIFY_TRIGGER === '0') return
+  if (rtBackoffMs > 0) return
+  if (rtTriggerTimer) return
+  const wait = Math.max(0, RT_TRIGGER_COOLDOWN_MS - (Date.now() - rtLastTriggerAt))
+  rtTriggerTimer = setTimeout(async () => {
+    rtTriggerTimer = null
+    rtLastTriggerAt = Date.now()
+    try { await feishuRealtimeTick() } catch {}
+  }, wait)
+}
+
+function notifyFeishuAt(cand, count) {
+  if (process.env.ZZWORK_PROACTIVE_NOTIFY === '0') return
+  try {
+    const { Notification } = require('electron')
+    if (!Notification || !Notification.isSupported()) return
+    const refs = (cand && cand.refs) || {}
+    const where = [refs.chatName, refs.sender].filter(Boolean).join(' · ')
+    const n = new Notification({
+      title: count > 1 ? `飞书有 ${count} 条 @你` : '飞书有人 @你',
+      body: (where ? where + '：' : '') + '有新消息，正在后台核实是否需要你处理'
+    })
+    n.show()
+  } catch {}
+}
+
+function larkBins() {
+  const home = os.homedir()
+  const list = process.platform === 'win32'
+    ? ['lark-cli.cmd', 'lark-cli']
+    : ['lark-cli', path.join(home, '.local/bin/lark-cli'), path.join(home, '.local/node/bin/lark-cli'), path.join(home, '.npm-global/bin/lark-cli')]
+  return [...new Set(list)]
+}
+function runLark(args, extraEnv, timeout = 30000) {
+  const opt = {
+    timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, shell: process.platform === 'win32',
+    env: { ...process.env, ...(extraEnv || {}) }
+  }
+  const tryBin = (i) => new Promise((resolve) => {
+    if (i >= larkBins().length) return resolve({ ok: false, missing: true, stdout: '', stderr: 'lark-cli not found' })
+    execFile(larkBins()[i], args, opt, (err, stdout, stderr) => {
+      if (err && /ENOENT/.test(err.message || '')) return resolve(tryBin(i + 1))
+      resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') })
+    })
+  })
+  return tryBin(0)
+}
+function plainText(s) {
+  return String(s || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ').trim()
+}
+async function feishuSelfOpenId(env) {
+  if (rtSelfId) return rtSelfId
+  try {
+    const r = await runLark(['contact', '+get-user', '--format', 'json', '--as', 'user'], env, 15000)
+    const j = extractJson(r.stdout)
+    const u = (j && (j.data && (j.data.user || j.data) || j.user || j)) || {}
+    rtSelfId = String(u.open_id || u.openid || '')
+  } catch {}
+  return rtSelfId
+}
+
+function isoLark(ms) {
+  // CLI/开放平台只接受秒级 ISO 8601；toISOString() 的毫秒 + Z 会触发 field validation failed
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, '+00:00')
+}
+
+async function feishuRealtimeTick() {
+  if (rtInFlight) return
+  rtInFlight = true
+  const S = getStore()
+  const src = SOURCES.find((s) => s.id === 'feishu')
+  try {
+    const env = feishuEnv()
+    if (!Object.keys(env).length) {
+      rtStatus = { ok: false, message: '实时监听暂停：飞书未认证', at: Date.now() }
+      return
+    }
+    const now = Date.now()
+    const stored = Number(S.getSetting('proactive:rt:feishu:cursor', '') || 0)
+    // 从上次游标再往前多扫 60 秒：消息搜索按创建时间过滤，客户端通知/索引可能晚于消息本身，
+    // 留出重叠窗口避免“通知先到、搜索还查不到”时把游标推过头；重复项按 message_id 去重。
+    const base = Math.max(stored || 0, now - 2 * 60 * 1000)
+    let startMs = Math.max(0, base - RT_OVERLAP_MS)
+    if (startMs >= now) startMs = now - RT_OVERLAP_MS
+    const r = await runLark([
+      'im', '+messages-search', '--is-at-me',
+      '--start', isoLark(startMs), '--end', isoLark(now),
+      '--page-size', '50', '--no-reactions', '--format', 'json', '--as', 'user'
+    ], env, 30000)
+    const j = extractJson(r.stdout)
+    if (!j || j.ok === false) {
+      const msg = (j && j.error && (j.error.message || j.error.subtype)) || (r.stderr || '').slice(0, 200) || '消息搜索失败'
+      const limited = /99991400|rate.?limit|frequency|too many|频率/i.test(msg)
+      if (limited) rtBackoffMs = Math.min(Math.max(rtBackoffMs * 2, 60000), 10 * 60 * 1000)
+      const waitSec = Math.round((RT_INTERVAL + rtBackoffMs) / 1000)
+      rtStatus = {
+        ok: false,
+        message: '实时监听失败：' + msg + (limited ? `（${waitSec} 秒后重试）` : ''),
+        at: Date.now()
+      }
+      // token 可能过期：下一次探测/检查会刷新；这里不主动打断轮询
+      return
+    }
+    rtBackoffMs = 0
+    const self = await feishuSelfOpenId(env)
+    if (!self) {
+      rtStatus = { ok: false, message: '实时监听失败：无法确认当前用户身份', at: Date.now() }
+      return
+    }
+    const msgs = (j.data && Array.isArray(j.data.messages)) ? j.data.messages : []
+    const collector = ensureCollector(S, src)
+    let created = 0, found = 0, lastCand = null
+    for (const m of msgs) {
+      const mid = String((m && m.message_id) || '')
+      if (!mid) continue
+      const senderId = String((m.sender && (m.sender.open_id || m.sender.id)) || '')
+      if (senderId === self) continue
+      const mentions = Array.isArray(m.mentions) ? m.mentions : []
+      // messages-search 的 --is-at-me 是粗筛：@所有人、只 @ 别人的消息、卡片通知都会命中。
+      // 唯一可靠标志是 mentions 里出现自己的 open_id；@所有人 按现有产品选择继续忽略。
+      if (!mentions.some((x) => x && x.id === self)) continue
+      const content = plainText(m.content)
+      const ext = 'feishu:msg:' + mid
+      if (findItemTask(S, 'feishu', ext)) continue
+      found++
+      const title = content.slice(0, 60) || ('飞书@我 · ' + String(m.chat_name || ''))
+      const chatId = String(m.chat_id || '')
+      const threadId = String(m.thread_id || m.root_id || '')
+      const topicKey = chatId
+        ? ('feishu:' + chatId + (m.chat_type === 'p2p' ? '' : threadId ? ':thread:' + threadId : ':msg:' + mid))
+        : ''
+      const cand = {
+        externalId: ext,
+        title,
+        summary: content.slice(0, 1000),
+        hint: '实时监听：' + (m.chat_type === 'p2p' ? '私聊' : '群消息@我'),
+        topicKey,
+        refs: {
+          messageId: mid, chatId: m.chat_id || '', chatName: m.chat_name || '', chatType: m.chat_type || '',
+          threadId, sender: m.sender && (m.sender.name || senderId) || '', createTime: m.create_time || '',
+          appLink: m.message_app_link || '', msgType: m.msg_type || ''
+        }
+      }
+      const up = upsertCandidate(S, src, cand, collector.agent_id)
+      if (up && !up.skipped) {
+        enqueueVerify(up.taskId)
+        created++
+        if (up.created) lastCand = cand
+      }
+    }
+    if (lastCand) notifyFeishuAt(lastCand, created)
+    try { S.setSetting('proactive:rt:feishu:cursor', String(now)) } catch {}
+    rtStatus = { ok: true, message: '实时监听中' + (found ? '（新 @ ' + found + '）' : ''), at: now }
+    emitCheck({ phase: 'realtime', sourceId: 'feishu', name: '飞书', found, created })
+  } catch (e) {
+    rtStatus = { ok: false, message: '实时监听失败：' + (e.message || String(e)), at: Date.now() }
+  } finally {
+    rtInFlight = false
+  }
+}
+
+function ensureFeishuRealtime() {
+  if (process.env.ZZWORK_PROACTIVE_RT_DISABLE === '1') return
+  if (rtTimer) return
+  // 飞书桌面通知是低延迟引线；拿不到通知权限时只是不启用，分钟级轮询照常。
+  try { notifyWatch.start(triggerFeishuRealtime) } catch {}
+  const loop = async () => {
+    try { await feishuRealtimeTick() } catch {}
+    // 抖动 + 失败退避：多客户端共用一个应用时，避免整点/同一秒一起打满 100 次/分钟。
+    const delay = RT_INTERVAL + Math.floor(Math.random() * RT_JITTER_MS) + rtBackoffMs
+    try { rtTimer = setTimeout(loop, delay) } catch { rtTimer = null }
+  }
+  rtTimer = setTimeout(loop, 1500)
+}
+function stopFeishuRealtime() {
+  if (rtTimer) { try { clearTimeout(rtTimer) } catch {} }
+  rtTimer = null
+}
+
+// 第一阶段：只读粗筛候选；不做深度核实，逐点核实交给 verifyPrompt。
+function collectPrompt(src, sel, win) {
   const me = appUserEmail() || '当前用户'
   const ids = Array.isArray(sel) && sel.length ? sel : (src.checks || []).map((c) => c.id)
   const set = new Set(ids)
@@ -837,19 +1673,15 @@ function pollPrompt(src, sel, win) {
     : `只看最近 ${FIRST_WINDOW_DAYS} 天（${since} 之后）有新增或更新的条目；更早的历史请忽略。`
   const prefs = preferencesBlock()
   const hint = authHintOf(src)
-  return `你现在只做「只读侦察」，严禁任何写操作（不发送消息、不评论、不修改或流转任何工单）。\n` +
+  return `你现在做「第一阶段：只读粗筛」，严禁任何写操作（不发送消息、不评论、不修改或流转任何工单）。\n` +
     (prefs ? `【主动任务经验】（据此判断哪些该报、哪些是噪音，与该经验冲突时以经验为准）：\n${prefs}\n\n` : '') +
     `请先按对应 skill 的认证要求确保已登录并加载好凭据${hint ? '（' + hint + '）' : ''}，` +
     `再用 ${src.skill} skill（经其 CLI）拉取下面这些信息：\n${lines}\n` +
     `${range}不要把消息正文或整份列表回传/落盘，只在你本地判断完即可。\n` +
-    `然后逐个判断：哪些事项确实需要我（${me}）本人去处理？对每个候选先做只读核实其当前状态` +
-    `（例如涉及权限/开通/审批/状态的，先查是否其实已经具备、已解决、或已有他人处理完成），再决定：\n` +
-    `- 已经解决的、不需要我参与的、或对方已明确无需处理的 —— 直接丢弃，不要输出；\n` +
-    `- 确实需要我处理的 —— 给出可落地的「解决步骤」（基于 ${src.skill} 的能力，2~5 条，每条一句话、尽量可直接执行）。\n` +
-    `全程只读，严禁任何写操作。\n` +
+    `这一阶段只收集「可能」需要我（${me}）本人处理的候选，不做深度核实；不确定的也保留，后续会逐点核实。\n` +
     `只输出一个 JSON 数组（放在代码块中，不要任何其它文字）。每项字段：\n` +
-    `{"externalId":"稳定且唯一的标识(如消息/工单/MR ID或链接)","title":"不超过40字的标题","summary":"不超过200字，为何需要我处理","verify":"一句话说明你如何核实其当前状态","steps":["步骤1","步骤2"]}\n` +
-    `最多 10 项；没有需要我处理的就输出 []。不要编造，只基于真实拉取到的数据。`
+    `{"externalId":"稳定且唯一的标识(如消息/工单/MR ID或链接)","title":"不超过40字的标题","summary":"不超过200字的线索","hint":"可选，为什么可能要我处理","topicKey":"可选，同一话题/会话/工单的稳定标识：飞书用 chat_id + thread_id（无 thread 可省），工单用 issue/MR 键；同一 topicKey 的新内容会接回原待办继续处理","refs":{...可选，执行时需要的关键引用：会话/群/工单/消息 id/链接}}\n` +
+    `最多 ${MAX_CANDIDATES} 项；没有候选就输出 []。不要编造，只基于真实拉取到的数据。`
 }
 
 // 检查进度广播：把每个信息源的开始/跳过/完成/失败经 chat:event 推给渲染层，
@@ -860,35 +1692,40 @@ function emitCheck(o) {
 
 async function check(payload) {
   const sourceId = payload && payload.sourceId
+  const auto = !!(payload && payload.auto)
   const targets = sourceId ? SOURCES.filter((s) => s.id === sourceId) : SOURCES
   const results = []
+  let attempted = 0
   // 单源侦察回合超时（默认 5 分钟，可用 ZZWORK_PROACTIVE_CHECK_MS 覆盖）：
   // 执行体卡死/死循环/等一个没人回答的提问时中止该回合，避免 check() 永远挂住。
   const roundTimeoutMs = Number(process.env.ZZWORK_PROACTIVE_CHECK_MS) || 5 * 60 * 1000
   for (const src of targets) {
     if (inflight.has(src.id)) {
-      results.push({ sourceId: src.id, ok: false, busy: true })
-      emitCheck({ phase: 'skip', sourceId: src.id, name: src.name, reason: '忙碌中' })
+      results.push({ sourceId: src.id, ok: false, busy: true, skipped: true })
+      if (!auto) emitCheck({ phase: 'skip', sourceId: src.id, name: src.name, reason: '忙碌中' })
       continue
     }
     const sel = selectedChecks(src)
     if (!sel.length) {
       // 查询式信息源默认不参与检查：批量检查时静默跳过；显式单源检查才提示未选择。
+      if (auto) continue
       if (src.kind === 'query' && !sourceId) continue
       results.push({ sourceId: src.id, ok: false, error: '未选择获取项' })
       emitCheck({ phase: 'skip', sourceId: src.id, name: src.name, reason: '未选择获取项' })
       continue
     }
-    const st = await probeSource(src)
+    // 每轮检查前强制刷新一次飞书认证（check_auth.py 会重写 env），避免用过期 token 侦察
+    const st = await probeSource(src, { refreshAuth: true })
     if (!st.connected) {
       // 未连接：直接跳过该源并明确提示去重新连接（不再继续往下跑侦察回合）。
       const base = st.reason || '未连接'
       const reason = /连接/.test(base) ? base : base + '，请点「连接」重新认证'
-      results.push({ sourceId: src.id, ok: false, error: reason })
-      emitCheck({ phase: 'skip', sourceId: src.id, name: src.name, reason })
+      results.push({ sourceId: src.id, ok: false, error: reason, skipped: true })
+      if (!auto) emitCheck({ phase: 'skip', sourceId: src.id, name: src.name, reason })
       continue
     }
     inflight.add(src.id)
+    attempted++
     try {
       const S = getStore()
       const collector = ensureCollector(S, src)
@@ -900,6 +1737,7 @@ async function check(payload) {
         let settled = false
         let timedOut = false
         let runId = ''
+        let sendErr = ''
         let timer = null
         const finish = (v) => { if (!settled) { settled = true; if (timer) { clearTimeout(timer); timer = null } resolve(v) } }
         timer = setTimeout(() => {
@@ -909,7 +1747,7 @@ async function check(payload) {
         }, roundTimeoutMs)
         try {
           const p = chat.send({
-            taskId: collector.id, sessionId: session.id, text: pollPrompt(src, sel, win),
+            taskId: collector.id, sessionId: session.id, text: collectPrompt(src, sel, win),
             onFinish: ({ status }) => {
               if (status !== 'done') return finish({ ok: false })
               try {
@@ -925,26 +1763,40 @@ async function check(payload) {
           } else if (p && p.runId) {
             runId = p.runId
           }
-        } catch { finish({ ok: false }) }
+        } catch (e) { sendErr = (e && e.message) || String(e); finish({ ok: false, error: sendErr }) }
       })
       if (round.timeout) {
         const res = { sourceId: src.id, ok: false, error: '侦察超时已中止（该信息源可能卡住），请重试；若仍失败请重新「连接」' }
         results.push(res); emitCheck({ phase: 'error', ...res, name: src.name }); continue
       }
       if (!round.ok) {
-        const res = { sourceId: src.id, ok: false, error: '侦察回合失败' }
+        let detail = round.error || ''
+        try {
+          const rs = S.listRuns(collector.id) || []
+          const last = rs.length ? rs[rs.length - 1] : null
+          if (last && last.error) detail = String(last.error)
+        } catch {}
+        const res = { sourceId: src.id, ok: false, error: '侦察回合失败' + (detail ? '：' + detail : '') }
         results.push(res); emitCheck({ phase: 'error', ...res, name: src.name }); continue
       }
       const text = round.text || ''
       const parsed = parseItemsJson(text)
-      const ing = ingest({ sourceId: src.id, items: parsed })
+      // 第一阶段只收集候选；逐点深判在后台的独立 item 任务/会话里进行
+      const candidates = parsed.map(normalizeCandidate).filter(Boolean).slice(0, MAX_CANDIDATES)
+      let created = 0, updated = 0, verifying = 0
+      for (const c of candidates) {
+        const r = upsertCandidate(S, src, c, collector.agent_id)
+        if (!r) continue
+        if (r.created) created++
+        if (r.updated) updated++
+        if (!r.skipped && enqueueVerify(r.taskId)) verifying++
+      }
+      // 粗筛完成后，用新拉到的数据顺带复核仍待处理的旧项（动作没变不亮红点）
+      const reverified = reverifyActiveItems(src.id)
       setLastChecked(src.id, startedAt)
-      const res = { sourceId: src.id, ok: true, found: parsed.length, created: ing.created.length, updated: ing.updated.length }
+      const res = { sourceId: src.id, ok: true, found: candidates.length, created, updated, verifying, reverified }
       results.push(res)
-      emitCheck({
-        phase: 'done', ...res, name: src.name,
-        items: parsed.slice(0, 20).map((it) => ({ title: String((it && it.title) || ''), summary: String((it && it.summary) || '') }))
-      })
+      emitCheck({ phase: 'collected', ...res, name: src.name })
     } catch (e) {
       results.push({ sourceId: src.id, ok: false, error: e.message })
       emitCheck({ phase: 'error', sourceId: src.id, name: src.name, error: e.message })
@@ -952,9 +1804,11 @@ async function check(payload) {
       inflight.delete(src.id)
     }
   }
-  emitCheck({ phase: 'all-done', results })
-  maybeTrain()
-  return { results }
+  if (!auto || attempted > 0) {
+    emitCheck({ phase: 'all-done', results })
+    maybeTrain()
+  }
+  return { results, attempted }
 }
 
 module.exports = {
@@ -967,8 +1821,10 @@ module.exports = {
   connectCancel,
   execute,
   check,
+  autoCheckStatus,
   setSelectedChecks,
   decide,
+  updatePlan,
   trainPreferences,
   prefs: () => ensurePrefsFile(),
   feedback: () => readFeedback(),
@@ -982,9 +1838,21 @@ module.exports = {
     ipcMain.handle('zz:proactive:execute', (_e, p) => execute(p || {}))
     ipcMain.handle('zz:proactive:setChecks', (_e, p) => setSelectedChecks(p && p.sourceId, p && p.ids))
     ipcMain.handle('zz:proactive:check', (_e, p) => check(p || {}))
+    ipcMain.handle('zz:proactive:auto', () => autoCheckStatus())
     ipcMain.handle('zz:proactive:decide', (_e, p) => decide(p || {}))
+    ipcMain.handle('zz:proactive:updatePlan', (_e, p) => updatePlan(p || {}))
     ipcMain.handle('zz:proactive:prefs', () => ensurePrefsFile())
     ipcMain.handle('zz:proactive:feedback', () => readFeedback())
     ipcMain.handle('zz:proactive:train', (_e, p) => trainPreferences(p || {}))
+    // 上次进程若在执行中退出，先清掉执行标记，避免界面一直卡在「执行中」
+    try { recoverStaleExecuting() } catch {}
+    // 应用重启后续跑上次未完成的逐点核实（run 已被标记中断）
+    try { setTimeout(() => { try { resumeVerifications() } catch {} }, 1500) } catch {}
+    // 飞书实时 @ 轮询（user token 不支持 event consume；命中后仍走两阶段核实）
+    try { setTimeout(() => { try { ensureFeishuRealtime() } catch {} }, 3000) } catch {}
+    // 每 30 分钟全量粗筛一次；过期则启动后 1 分钟内补跑
+    try { setTimeout(() => { try { scheduleAutoCheck() } catch {} }, 5000) } catch {}
+    // 每天自动蒸馏一次偏好
+    try { setTimeout(() => { try { scheduleDailyTraining() } catch {} }, 6000) } catch {}
   }
 }

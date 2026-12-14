@@ -17,24 +17,32 @@ export function openProactiveDialog(opts) {
     if (!host) { resolve(null); return }
 
     const steps = Array.isArray(item.steps) ? item.steps : []
-    const planHtml = (item.summary || item.verify || steps.length)
+    const planHtml = (item.summary || item.verify || steps.length || item.judged)
       ? `<div class="proplan">
           ${item.summary ? `<div class="ppsum">${esc(item.summary)}</div>` : ''}
-          ${item.verify ? `<div class="ppver">${ic('shield-check', 12)}<span>已核实：${esc(item.verify)}</span></div>` : ''}
-          ${steps.length ? `<div class="ppstept">解决步骤</div><ol class="ppsteps">${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
+          ${item.verify ? `<div class="ppver">${ic('shield-check', 12)}<span>核实依据：${esc(item.verify)}</span></div>` : ''}
+          ${steps.length ? `<div class="ppstept">执行动作</div><ol class="ppsteps">${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
         </div>`
       : ''
 
-    const done = item.status === 'done'
+    const done = item.status === 'done' || item.bucket === 'done'
     const dec = item.decision || ''
-    const decided = dec === 'adopt' || dec === 'adopt_edited' || dec === 'ignore'
-    const initState = done ? '已完成' : (decided ? (dec === 'ignore' ? '已忽略' : '已采纳') : '待确认')
-    const actsHtml = (!decided && !done)
+    const ignored = item.bucket === 'ignored'
+    const decided = ignored || dec === 'adopt' || dec === 'adopt_edited' || dec === 'ignore'
+    const execRunning = !!item.executing
+    const initState = execRunning ? '执行中…' : (done ? '已完成' : (ignored || dec === 'ignore' ? '已忽略' : (decided ? '已采纳' : '待确认')))
+    const canExec = !done && !execRunning && (!decided || !!item.executeError)
+    const actsHtml = execRunning
       ? `<span class="pdacts" id="pdActs">
-          <button class="btn sm primary" data-act="exec">执行</button>
+          <button class="btn sm primary" data-act="exec" disabled>执行中</button>
           <button class="btn sm" data-act="ignore">忽略</button>
         </span>`
-      : (done ? '<span class="pdhint done">已完成</span>' : `<span class="pdhint">${dec === 'ignore' ? '已忽略' : '已采纳'}</span>`)
+      : canExec
+        ? `<span class="pdacts" id="pdActs">
+          <button class="btn sm primary" data-act="exec">${item.executeError ? '重试执行' : '执行'}</button>
+          <button class="btn sm" data-act="ignore">忽略</button>
+        </span>`
+        : (done ? '<span class="pdhint done">已完成</span>' : `<span class="pdhint">${dec === 'ignore' || ignored ? '已忽略' : '已采纳'}</span>`)
 
     const mask = document.createElement('div')
     mask.className = 'zz-modal-mask'
@@ -51,7 +59,7 @@ export function openProactiveDialog(opts) {
         <div class="aempty"><span class="aspin"></span>正在载入对话…</div>
       </div>
       <div class="adfoot">
-        <input class="ainput" id="pdInput" type="text" placeholder="和模型聊聊，调整方案后回车（可选）" autocomplete="off" spellcheck="false">
+        <input class="ainput" id="pdInput" type="text" placeholder="可继续追问或调整执行动作后回车（可选）" autocomplete="off" spellcheck="false">
         <button class="btn sm" data-act="send">发送</button>
         ${actsHtml}
       </div>
@@ -65,8 +73,8 @@ export function openProactiveDialog(opts) {
 
     let sessionId = ''
     let runId = ''
-    let running = false
-    let executing = false
+    let running = !!item.executing
+    let executing = !!item.executing
     let closed = false
     let cur = null
     let renderTimer = null
@@ -122,6 +130,115 @@ export function openProactiveDialog(opts) {
       body.appendChild(wrap)
       hasContent = true
       scrollBottom()
+    }
+
+    // 用户在弹框里追问时，不希望模型继续回核实用的 JSON；引导它用自然语言 + 动作列表回答。
+    const REFINE_PREFIX = '你现在是在和用户确认这个主动待办的处理方案'
+    function refinePrompt(text) {
+      return REFINE_PREFIX + '。请用简洁中文回答，不要输出核实用的 JSON（不要输出 {"decision":...}）。\n' +
+        '如果用户要求调整动作，请在回答最后用「动作：」开头逐行列出最终动作（每条一行，最多 6 条），例如：动作：给张三回复「收到」。\n' +
+        '动作没变就不用列；不要把动作写成 JSON。\n' +
+        '用户说：' + text
+    }
+    function userTextOf(content) {
+      const s = String(content || '')
+      if (s.startsWith(REFINE_PREFIX)) {
+        const i = s.lastIndexOf('用户说：')
+        if (i >= 0) return s.slice(i + '用户说：'.length).trim()
+      }
+      return s
+    }
+    function parsePlanJson(text) {
+      const s = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
+      const a = s.indexOf('{'), b = s.lastIndexOf('}')
+      if (a < 0 || b <= a) return null
+      try {
+        const j = JSON.parse(s.slice(a, b + 1))
+        const actions = Array.isArray(j.actions) ? j.actions.map((x) => String(x || '').trim()).filter(Boolean) : []
+        const decision = String(j.decision || '').toLowerCase()
+        if (!actions.length) {
+          if (decision === 'drop' || decision === 'no_action' || decision === 'noaction') {
+            return { actions: [], drop: true, reason: String(j.reason || ''), evidence: String(j.evidence || '') }
+          }
+          return null
+        }
+        return { actions, reason: String(j.reason || ''), evidence: String(j.evidence || '') }
+      } catch { return null }
+    }
+    function planActionsHtml(actions, reason) {
+      return `<div class="ajson"><div class="ajt">建议动作</div><ol class="ajlist">${actions.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>${reason ? `<div class="ajr">${esc(reason)}</div>` : ''}</div>`
+    }
+    // 模型按「动作：xxx」逐行列动作；把这些行从正文里剥出来，正文照常显示，动作单独成列表
+    function parseActionLines(text) {
+      const actions = []
+      const kept = []
+      for (const line of String(text || '').split(/\r?\n/)) {
+        const m = line.match(/^\s*动作[:：]\s*(.+?)\s*$/)
+        if (m && m[1]) actions.push(m[1])
+        else kept.push(line)
+      }
+      return { actions: actions.filter(Boolean).slice(0, 8), text: kept.join('\n').trim() }
+    }
+    function showTurn(prose, actions, reason) {
+      clearEmpty()
+      const html = (prose ? renderMarkdown(prose) : '') + (actions.length ? planActionsHtml(actions, reason) : '')
+      if (cur && cur.textEl) {
+        cur.textEl.innerHTML = html
+        highlightIn(cur.textEl)
+        bindMarkdownClicks(cur.textEl)
+        hasContent = true
+        scrollBottom()
+        return
+      }
+      const wrap = document.createElement('div')
+      wrap.className = 'amsg a'
+      wrap.innerHTML = html
+      body.appendChild(wrap)
+      highlightIn(wrap)
+      bindMarkdownClicks(wrap)
+      hasContent = true
+      scrollBottom()
+    }
+    function showPlan(actions, reason) {
+      clearEmpty()
+      const html = planActionsHtml(actions, reason)
+      if (cur && cur.textEl) {
+        cur.textEl.innerHTML = html
+        hasContent = true
+        scrollBottom()
+        return
+      }
+      const wrap = document.createElement('div')
+      wrap.className = 'amsg a'
+      wrap.innerHTML = html
+      body.appendChild(wrap)
+      hasContent = true
+      scrollBottom()
+    }
+    function showPlanText(text) {
+      clearEmpty()
+      if (cur && cur.textEl) {
+        cur.textEl.innerHTML = renderMarkdown(String(text || ''))
+        hasContent = true
+        scrollBottom()
+        return
+      }
+      appendAssistant(text)
+    }
+    function syncPlanSteps(actions) {
+      const planEl = mask.querySelector('.proplan')
+      if (!planEl) return
+      let ol = planEl.querySelector('.ppsteps')
+      if (!ol) {
+        const lab = document.createElement('div')
+        lab.className = 'ppstept'
+        lab.textContent = '执行动作'
+        ol = document.createElement('ol')
+        ol.className = 'ppsteps'
+        planEl.appendChild(lab)
+        planEl.appendChild(ol)
+      }
+      ol.innerHTML = actions.map((s) => `<li>${esc(s)}</li>`).join('')
     }
 
     function pushDelta(t) {
@@ -233,9 +350,30 @@ export function openProactiveDialog(opts) {
 
     function onDone(ev) {
       running = false
+      const err = (ev && ev.error) || ''
+      // 方案讨论回合如果模型仍回了核实 JSON：把 JSON 换成动作列表，并回写方案
+      const finalText = String((ev && ev.content) || (cur && cur.text) || '')
+      const turn = (!executing && !err && finalText) ? parseActionLines(finalText) : { actions: [], text: finalText }
+      if (turn.actions.length) {
+        showTurn(turn.text, turn.actions, '')
+        syncPlanSteps(turn.actions)
+        proInvoke('updatePlan', { taskId, actions: turn.actions })
+          .then(() => { try { onChanged && onChanged() } catch {} })
+          .catch(() => {})
+      } else {
+        const plan = (!executing && !err && finalText) ? parsePlanJson(finalText) : null
+        if (plan && !plan.drop) {
+          showPlan(plan.actions, plan.reason)
+          syncPlanSteps(plan.actions)
+          proInvoke('updatePlan', { taskId, actions: plan.actions, verify: plan.evidence, summary: plan.reason })
+            .then(() => { try { onChanged && onChanged() } catch {} })
+            .catch(() => {})
+        } else if (plan && plan.drop) {
+          showPlanText('无需处理：' + (plan.reason || '核实后判断不需要动作'))
+        }
+      }
       runId = ''
       cur = null
-      const err = (ev && ev.error) || ''
       if (closed) return
       if (executing) {
         executing = false
@@ -266,15 +404,17 @@ export function openProactiveDialog(opts) {
       if (!text) return
       inputEl.value = ''
       appendUser(text)
+      // 执行回合里用户插话保持原文；方案讨论则包一层提示，避免模型继续吐核实 JSON
+      const outbound = executing ? text : refinePrompt(text)
       try {
         if (running && runId) {
-          const r = await chatApi('inject', { taskId, sessionId, runId, text })
+          const r = await chatApi('inject', { taskId, sessionId, runId, text: outbound })
           if (!r || !r.injected) {
-            const s = await chatApi('send', { taskId, sessionId, text })
+            const s = await chatApi('send', { taskId, sessionId, text: outbound })
             if (s && s.runId) { runId = s.runId; running = true }
           }
         } else {
-          const s = await chatApi('send', { taskId, sessionId, text })
+          const s = await chatApi('send', { taskId, sessionId, text: outbound })
           if (s && s.runId) { runId = s.runId; running = true }
         }
       } catch (e) {
@@ -292,6 +432,7 @@ export function openProactiveDialog(opts) {
       try {
         const r = await proInvoke('execute', { taskId })
         if (r && r.runId) runId = r.runId
+        try { onChanged && onChanged() } catch {}
       } catch (e) {
         executing = false
         running = false
@@ -324,7 +465,10 @@ export function openProactiveDialog(opts) {
       else if (act === 'ignore') doIgnore()
     })
     mask.addEventListener('mousedown', (e) => { if (e.target === mask) close({ canceled: true }) })
-    inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSend() } })
+    inputEl.addEventListener('keydown', (e) => {
+      // 中文输入法选词时按 Enter 只结束候选词，不能当发送
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); doSend() }
+    })
 
     // 预加载历史对话，再按需自动执行
     ;(async () => {
@@ -333,13 +477,21 @@ export function openProactiveDialog(opts) {
         sessionId = (r && r.session && r.session.id) || ''
         const msgs = (r && r.messages) || []
         clearEmpty()
+        // 核实会话里的内部提示词（逐点核实/执行）和核实 JSON 不是给人看的：
+        // 上面已经有摘要、核实依据和执行动作，这里只保留用户追问与执行结果。
+        const INTERNAL_PROMPT = /^(你是主动任务的「逐点核实器」|你现在做「第一阶段：只读粗筛」|现在执行这个主动待办|请帮我在本机完成「|【任务】)/
         for (const m of msgs) {
           const kind = m.kind || ''
           if (kind === 'aux') continue
           const content = String(m.content || '')
           if (!content.trim()) continue
-          if (m.role === 'user') appendUser(content)
-          else appendAssistant(content)
+          if (m.role === 'user') {
+            if (INTERNAL_PROMPT.test(content.trim())) continue
+            appendUser(userTextOf(content))
+          } else {
+            if (/"decision"\s*:/.test(content) && /"actions"\s*:/.test(content)) continue
+            appendAssistant(content)
+          }
         }
         if (r && r.live && r.live.runId) {
           runId = r.live.runId
@@ -351,7 +503,9 @@ export function openProactiveDialog(opts) {
             renderCur()
           }
         }
-        if (!hasContent) body.innerHTML = '<div class="aempty">暂无对话。可在下方输入，和模型确认或调整方案；确认后点「执行」。</div>'
+        if (!hasContent) {
+          body.innerHTML = '<div class="aempty">可在下方继续追问或调整动作；确认后点「执行」。</div>'
+        }
         scrollBottom()
       } catch {
         body.innerHTML = '<div class="aempty">对话载入失败（不影响执行/忽略）。</div>'

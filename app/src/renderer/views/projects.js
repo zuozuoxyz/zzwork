@@ -1,6 +1,6 @@
 // 项目视图：分组 + 任务树
 import { store, fsapi, dialog, env as envApi } from '../lib/api.js'
-import { state, emit, isArchived, isNotesVault, isOnboardingTask, isProactiveTask } from '../lib/state.js'
+import { state, emit, isArchived, isNotesVault, isOnboardingTask, isProactiveTask, isOrchestratorTask } from '../lib/state.js'
 import { $, esc, ic, taskIcon, refreshIcons, joinPath, safeName, dirname, envLabelFromPath, fmtTime } from '../lib/ui.js'
 import { reloadTasks, reloadGroups, reloadTrash } from '../lib/data.js'
 import { promptText, openModal } from '../components/modal.js'
@@ -157,7 +157,7 @@ export function renderProjects() {
   const byGroup = new Map()
   const ungrouped = []
   for (const t of state.tasks) {
-    if (t.scope === 'board' || isArchived(t) || isNotesVault(t) || isOnboardingTask(t) || isProactiveTask(t)) continue
+    if (t.scope === 'board' || isArchived(t) || isNotesVault(t) || isOnboardingTask(t) || isProactiveTask(t) || isOrchestratorTask(t)) continue
     if (!match(t)) continue
     if (t.group_id && groupIds.has(t.group_id)) {
       if (!byGroup.has(t.group_id)) byGroup.set(t.group_id, [])
@@ -238,7 +238,7 @@ export function renderProjects() {
         : `<div class="empty" style="padding:8px 12px">回收站为空</div>`
     }
     // 归档（已完成的非看板任务，固定在回收站下方）
-    const arch = state.tasks.filter((t) => isArchived(t) && !isProactiveTask(t))
+    const arch = state.tasks.filter((t) => isArchived(t) && !isProactiveTask(t) && !isOrchestratorTask(t))
     markup += `<div class="row g archive-head${state.archiveOpen ? ' open' : ''}" data-archive="1">
       ${ic(state.archiveOpen ? 'chevron-down' : 'chevron-right', 12)}
       ${ic('archive', 13, '#8b949e')}
@@ -625,7 +625,7 @@ function showNewTaskModal({ envs, localEnv, groups, groupId }) {
     }
     const onKey = (e) => {
       if (e.key === 'Escape') { e.preventDefault(); close(null) }
-      else if (e.key === 'Enter' && e.target && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') { e.preventDefault(); submit() }
+      else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && e.target && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') { e.preventDefault(); submit() }
     }
     mask.addEventListener('mousedown', (e) => { if (e.target === mask) close(null) })
     mask.querySelector('[data-act="cancel"]').addEventListener('click', () => close(null))

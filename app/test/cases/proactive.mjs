@@ -271,13 +271,17 @@ export default [
       const prefs2 = await app.invoke('proactive', 'prefs')
       assert.ok(/MANUAL:BEGIN/.test(prefs2) && /LEARNED:BEGIN/.test(prefs2), '训练后仍保留人工/学习段')
 
-      // UI：已决定的卡片显示「已采纳/已忽略」徽标，未决定卡片显示采纳/忽略按钮
+      // UI：页签分流——进行中显示已采纳，忽略页签显示已忽略
       await openProactive(app)
-      await app.waitFor(`document.querySelectorAll('#proItems .pitem.decided').length >= 3`, 10000, '已决卡片渲染')
-      const txt = await app.text('#proItems')
-      assert.ok(txt.includes('已忽略'), '应显示「已忽略」：' + txt.slice(0, 200))
-      assert.ok(txt.includes('已采纳'), '应显示「已采纳」：' + txt.slice(0, 200))
+      await app.waitFor(`document.querySelectorAll('#proItems .pitem.decided').length >= 2`, 10000, '进行中已决卡片渲染')
+      const activeTxt = await app.text('#proItems')
+      assert.ok(activeTxt.includes('已采纳'), '进行中应显示「已采纳」：' + activeTxt.slice(0, 200))
+      await app.click('#proTabs [data-tab="ignored"]')
+      await app.waitFor(`!!document.querySelector('#proItems .pitem[data-task="${idB}"]')`, 10000, '忽略页签卡片')
+      const ignoredTxt = await app.text('#proItems')
+      assert.ok(ignoredTxt.includes('已忽略'), '忽略页签应显示「已忽略」：' + ignoredTxt.slice(0, 200))
       await app.screenshot('proactive-decided')
+      await app.click('#proTabs [data-tab="active"]')
 
       // 未知决定应报错
       await assert.rejects(() => app.invoke('proactive', 'decide', { taskId: idA, decision: 'nope' }), /未知决定/)
@@ -390,6 +394,44 @@ export default [
       assert.ok(res, '应返回飞书的检查结果：' + JSON.stringify(r))
       assert.equal(res.ok, false, '未连接应判失败/跳过（不应跑侦察回合）：' + JSON.stringify(res))
       assert.ok(/连接/.test(res.error || ''), '跳过原因应提示去「连接」重新认证：' + res.error)
+    }
+  },
+  {
+    name: '主动任务：两阶段核实中/自动丢弃不展示，ready 只展示执行动作',
+    async run(app, sb) {
+      const ts = Date.now()
+      const mk = async (stage, ext, extra = {}) => {
+        const dir = path.join(sb.work, 'pro-two-' + ext)
+        fs.mkdirSync(dir, { recursive: true })
+        const meta = { proactiveRole: 'item', source: 'jira', externalId: ext, summary: 'sum-' + ext, proactiveStage: stage, ...extra }
+        const t = await app.store('tasks.create', {
+          dto: { name: '两阶段-' + ext, type: 'proactive', scope: 'proactive', status: 'todo', path: dir, meta: JSON.stringify(meta) }
+        })
+        return { id: t.id, dir }
+      }
+      const dropped = await mk('dropped', 'drop-' + ts)
+      const verifying = await mk('verifying', 'verifying-' + ts)
+      const ready = await mk('ready', 'ready-' + ts, {
+        actions: ['回复 A：已处理', '记录结果'], steps: ['回复 A：已处理', '记录结果'],
+        verify: '核实依据 X', verifiedAt: Date.now()
+      })
+      try {
+        const its = await app.invoke('proactive', 'items')
+        const droppedIt = its.find((x) => x.id === dropped.id)
+        const verifyingIt = its.find((x) => x.id === verifying.id)
+        assert.ok(droppedIt && droppedIt.bucket === 'ignored', '自动丢弃项应进入忽略页签')
+        assert.ok(verifyingIt && verifyingIt.bucket === 'active', '核实中项应留在进行中')
+        const r = its.find((x) => x.id === ready.id)
+        assert.ok(r && r.bucket === 'active', 'ready 项应展示在进行中')
+        assert.deepEqual(r.steps, ['回复 A：已处理', '记录结果'], '展示的应是纯执行动作')
+        assert.equal(r.verify, '核实依据 X')
+        assert.equal(r.judged, true, '应标记有判断过程')
+      } finally {
+        for (const x of [dropped, verifying, ready]) {
+          try { await app.store('tasks.delete', { id: x.id }) } catch {}
+          fs.rmSync(x.dir, { recursive: true, force: true })
+        }
+      }
     }
   }
 ]

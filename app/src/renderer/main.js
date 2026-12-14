@@ -1,7 +1,9 @@
 // 渲染层入口：启动、数据装载、视图路由
 import { $, $$, refreshIcons } from './lib/ui.js'
-import { store, dialog, env as envApi, fsapi, notes as notesApi } from './lib/api.js'
-import { state, on, emit, activeTask, isArchived, isNotesVault } from './lib/state.js'
+import { invoke, store, dialog, env as envApi, fsapi, notes as notesApi } from './lib/api.js'
+import { toast } from './components/toast.js'
+import { state, on, emit, activeTask, isArchived, isNotesVault, isOrchestratorTask } from './lib/state.js'
+import { initOrchestratorView, mountOrchestratorRail, hideOrchestratorRail } from './views/orchestrator.js'
 import { loadBase, reloadSkills, scanAll, reloadTasks } from './lib/data.js'
 import { initProjectsView, renderProjects } from './views/projects.js'
 import { initProjectFiles, renderProjectFiles } from './views/projectFiles.js'
@@ -19,7 +21,7 @@ import { renderTabs, showPane } from './workbench/tabs.js'
 import { renderInfo } from './workbench/info.js'
 import { renderSession, initSessionView } from './workbench/session.js'
 import { renderChat, refreshChatHeader, initChatView } from './workbench/chat.js'
-import { openFile, activate, closeFile, closeFiles, closeAllFiles, restoreForTask } from './workbench/editor.js'
+import { openFile, openDiffTab, activate, closeFile, closeFiles, closeAllFiles, restoreForTask } from './workbench/editor.js'
 import { renderFileTree } from './workbench/fileTree.js'
 import { initTerminalView, attachTaskTerminal } from './workbench/terminal.js'
 import { initUpdate } from './update.js'
@@ -39,7 +41,30 @@ const SETTINGS_ROW_ID = { settings: 'setGeneralRow', envs: 'setEnvsRow', skills:
 
 function setView(v) {
   state.view = v
+  if (v !== 'projects') state.orchMode = false
   $$('.abi[data-view]').forEach((b) => b.classList.toggle('on', b.getAttribute('data-view') === v))
+  const orchBtn = $('#abiOrch')
+  if (orchBtn) orchBtn.classList.remove('on')
+  const root = $('#zzv')
+  const at = activeTask()
+  const orch = v === 'projects' && !!state.orchMode && at && isOrchestratorTask(at)
+  if (root) root.classList.toggle('orch', !!orch)
+  if (orch) {
+    mountOrchestratorRail(at, {
+      onOpenFile: async (path, name) => {
+        // 文件树点文件：退出整屏总管，回到项目视图的文件面板
+        state.orchMode = false
+        if (root) root.classList.remove('orch')
+        hideOrchestratorRail()
+        $$('.abi[data-view]').forEach((b) => b.classList.toggle('on', b.getAttribute('data-view') === 'projects'))
+        const ob = $('#abiOrch')
+        if (ob) ob.classList.remove('on')
+        await openFile(path, name)
+      }
+    }).catch(() => {})
+  } else {
+    hideOrchestratorRail()
+  }
   $('#abSet').classList.toggle('on', v === 'settings' || CONFIG_VIEWS.has(v))
   // 配置子页：设置侧栏常驻，分类列表叠在其下（不再把设置整列换掉）
   const stack = CONFIG_VIEWS.has(v)
@@ -72,6 +97,7 @@ function topTitleText() {
   const inCard = (state.pane === 'card' || state.pane === 'file') && state.cardActive && (state.mode === 'card' || state.mode === 'board')
   if (inCard) { const c = cardById(state.cardActive); if (c) return c.name || '未命名任务' }
   if (state.pane === 'inbox') return '需求便签'
+  if (state.pane === 'proactive') return '主动任务'
   if (state.mode === 'settings' || state.pane === 'settings') return '设置'
   if (state.mode === 'item') return (state.item && state.item.label) || '详情'
   if (state.mode === 'board' || state.pane === 'board') return '看板'
@@ -245,12 +271,15 @@ function renderSidebars() {
 
 async function selectTask(id) {
   abandonCardTabs()
+  state.inboxOpen = false
+  state.proactiveOpen = false
   if (!id) {
     closeAllFiles(state.taskId)
     state.taskId = null
     state.mode = 'task'
     state.item = null
     state.changes = []
+    state.orchMode = false
     setView('projects')
     emit('changes-updated')
     renderProjects()
@@ -281,9 +310,12 @@ async function selectTask(id) {
   state.mode = 'task'
   state.item = null
   state.pane = 'info'
+  const selTask = state.tasks.find((t) => t.id === id)
+  state.orchMode = !!(selTask && isOrchestratorTask(selTask))
   setView('projects')
-  // 笔记库是内部任务：不持久化为下次启动的活动任务
-  if (!isNotesVault(activeTask())) {
+  // 笔记库/主动任务待办是内部任务：不持久化为下次启动的活动任务
+  const opened = activeTask()
+  if (!isNotesVault(opened) && !(opened && opened.scope === 'proactive')) {
     try { await store('settings.set', { key: 'activeTaskId', value: id }) } catch {}
   }
   renderProjects()
@@ -295,6 +327,42 @@ async function selectTask(id) {
   try { autoAi = await store('settings.get', { key: 'ui:autoOpenAi', dflt: '1' }) } catch {}
   showPane((autoAi === '0' || isArchived(activeTask())) ? 'info' : 'ai')
   syncTerminal()
+  // 总管是隐藏任务：项目树不显示它，用最左侧的总管入口保持高亮
+  const at = activeTask()
+  if (at && at.scope === 'orchestrator') {
+    state.orchLastTaskId = at.id
+    try { store('settings.set', { key: 'ui:orchLastTaskId', value: at.id }).catch(() => {}) } catch {}
+    $$('.abi[data-view]').forEach((b) => b.classList.remove('on'))
+    const ob = $('#abiOrch')
+    if (ob) ob.classList.add('on')
+  }
+}
+
+// AI 总管：确保隐藏总管任务存在并打开其 AI 对话（可分发任务、汇总结果）
+async function openOrchestrator() {
+  try {
+    const cur = activeTask()
+    if (cur && !isOrchestratorTask(cur) && !isNotesVault(cur) && cur.scope !== 'board' && cur.scope !== 'proactive' && cur.scope !== 'onboard') {
+      state.prevTaskId = cur.id
+    }
+    await reloadTasks()
+    let lastId = state.orchLastTaskId
+    if (!lastId) { try { lastId = await store('settings.get', { key: 'ui:orchLastTaskId', dflt: '' }) } catch {} }
+    let taskId = (lastId && state.tasks.some((t) => t.id === lastId && isOrchestratorTask(t))) ? lastId : ''
+    if (!taskId) {
+      const r = await invoke('orchestrator', 'ensure')
+      if (!r || !r.taskId) throw new Error('对话任务创建失败')
+      taskId = r.taskId
+    }
+    await selectTask(taskId)
+    showPane('ai')
+    $$('.abi[data-view]').forEach((b) => b.classList.remove('on'))
+    const ob = $('#abiOrch')
+    if (ob) ob.classList.add('on')
+    refreshIcons()
+  } catch (e) {
+    toast('打开对话失败：' + ((e && e.message) || e), 'err', 5000)
+  }
 }
 
 function openItem(payload) {
@@ -352,6 +420,13 @@ function closeItem() {
 async function openInbox() {
   abandonCardTabs()
   rememberTaskPane()
+  const at = activeTask()
+  if (state.orchMode && at && isOrchestratorTask(at)) {
+    state.orchMode = false
+    const root = $('#zzv')
+    if (root) root.classList.remove('orch')
+    hideOrchestratorRail()
+  }
   state.inboxOpen = true
   state.proactiveOpen = false
   state.mode = 'task'
@@ -367,6 +442,13 @@ async function openInbox() {
 function closeInbox() {
   state.inboxOpen = false
   if (state.pane === 'inbox') {
+    const at = activeTask()
+    const internal = at && (isOrchestratorTask(at) || isNotesVault(at) || at.scope === 'board' || at.scope === 'proactive' || at.scope === 'onboard')
+    if (internal) {
+      const back = state.prevTaskId && state.tasks.some((t) => t.id === state.prevTaskId && !isOrchestratorTask(t) && !isNotesVault(t)) ? state.prevTaskId : null
+      selectTask(back).catch(() => {})
+      return
+    }
     let next = state.taskId ? (state.lastTaskPane || 'ai') : 'info'
     if (next === 'file' && !state.activeFile) next = 'ai'
     showPane(next)
@@ -378,6 +460,13 @@ function closeInbox() {
 function openProactive() {
   abandonCardTabs()
   rememberTaskPane()
+  const at = activeTask()
+  if (state.orchMode && at && isOrchestratorTask(at)) {
+    state.orchMode = false
+    const root = $('#zzv')
+    if (root) root.classList.remove('orch')
+    hideOrchestratorRail()
+  }
   state.inboxOpen = false
   state.proactiveOpen = true
   state.mode = 'task'
@@ -390,6 +479,13 @@ function openProactive() {
 function closeProactive() {
   state.proactiveOpen = false
   if (state.pane === 'proactive') {
+    const at = activeTask()
+    const internal = at && (isOrchestratorTask(at) || isNotesVault(at) || at.scope === 'board' || at.scope === 'proactive' || at.scope === 'onboard')
+    if (internal) {
+      const back = state.prevTaskId && state.tasks.some((t) => t.id === state.prevTaskId && !isOrchestratorTask(t) && !isNotesVault(t)) ? state.prevTaskId : null
+      selectTask(back).catch(() => {})
+      return
+    }
     let next = state.taskId ? (state.lastTaskPane || 'ai') : 'info'
     if (next === 'file' && !state.activeFile) next = 'ai'
     showPane(next)
@@ -399,6 +495,8 @@ function closeProactive() {
 
 function openBoard() {
   rememberTaskPane()
+  state.inboxOpen = false
+  state.proactiveOpen = false
   state.item = null
   setView('board')
   // 已有卡片标签时保留它们（标签条仍显示卡片），仅把编辑区切回看板
@@ -411,6 +509,8 @@ function openBoard() {
 async function openNotes() {
   abandonCardTabs()
   rememberTaskPane()
+  const prev = activeTask()
+  if (prev && !isNotesVault(prev) && !isOrchestratorTask(prev) && prev.scope !== 'board' && prev.scope !== 'proactive') state.prevTaskId = prev.id
   let taskId = null
   try { ({ taskId } = await notesApi('ensureVault')) } catch (e) { console.error('[notes]', e); return }
   if (!taskId) return
@@ -486,6 +586,27 @@ function bindEvents() {
   $$('.abi[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const v = btn.getAttribute('data-view')
+      if (v === 'projects') {
+        state.orchMode = false
+        const at = activeTask()
+        // 总管/笔记/看板卡/主动任务等内部任务不在项目树里：切回项目时清空，避免它们的对话/文件串到项目页
+        const internal = at && (
+          isOrchestratorTask(at) || isNotesVault(at) ||
+          at.scope === 'board' || at.scope === 'note' || at.scope === 'proactive' || at.scope === 'onboard'
+        )
+        if (internal) {
+          const back = state.prevTaskId && state.tasks.some((t) => t.id === state.prevTaskId && !isOrchestratorTask(t) && !isNotesVault(t))
+            ? state.prevTaskId
+            : null
+          selectTask(back).catch(() => {})
+          return
+        }
+        // 从看板/设置/卡片等整页模式返回常规任务工作区
+        if (state.mode === 'board' || state.mode === 'settings' || state.mode === 'card' || state.mode === 'item' ||
+          state.pane === 'inbox' || state.pane === 'proactive') {
+          exitSpecialMode()
+        }
+      }
       if (v === 'board') { openBoard(); return }
       if (v === 'notes') { openNotes().catch((e) => console.error('[notes]', e)); return }
       // 已在该类详情页则保留当前选择，不强行跳回默认项
@@ -499,6 +620,8 @@ function bindEvents() {
       exitSpecialMode()
     })
   })
+  const orchBtn = $('#abiOrch')
+  if (orchBtn) orchBtn.addEventListener('click', () => { openOrchestrator().catch(() => {}) })
   $('#abSet').addEventListener('click', openSettings)
   $('#setGeneralRow').addEventListener('click', openSettings)
   $('#setAboutRow').addEventListener('click', openSettings)
@@ -530,6 +653,14 @@ function bindEvents() {
   on('tabs-changed', renderTabs)
   on('file-activate', (p) => { if (p) activate(p) })
   on('file-close', (p) => { if (p) closeFile(p) })
+  // 从总管执行过程打开子任务 diff：先切到对应任务，再在该任务下打开标签页
+  on('open-task-diff', async (p) => {
+    if (!p) return
+    if (p.taskId) { try { await selectTask(p.taskId) } catch {} }
+    if (Array.isArray(p.files) && p.files.length) {
+      try { await openDiffTab(p.files, p.title || '本次修改') } catch {}
+    }
+  })
   on('file-close-many', (paths) => { if (Array.isArray(paths) && paths.length) closeFiles(paths) })
   on('open-file', (p) => { if (p) openFile(p.path, p.name) })
   on('tasks-changed', async () => {
@@ -607,6 +738,7 @@ async function boot() {
     initAccountView()
     initSessionView()
     initChatView()
+    initOrchestratorView()
     initInboxView()
     initProactiveView()
     initBoardView()
@@ -617,6 +749,12 @@ async function boot() {
     initOnboarding()
     await initSideSplit()
     bindEvents()
+    // 总管通过本机接口新建任务/看板/笔记后，主进程通知刷新侧栏
+    try {
+      window.zzwork.on('tasks-changed', () => {
+        reloadTasks().then(() => { emit('tasks-changed'); renderSidebars() }).catch(() => {})
+      })
+    } catch {}
 
     try {
       await loadBase()

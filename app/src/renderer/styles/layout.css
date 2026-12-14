@@ -385,6 +385,11 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 #zzv .prosrc .pcheck:hover { color: var(--fg) }
 #zzv .prosrc .pcheck input { margin: 0; accent-color: var(--accent); cursor: pointer }
 #zzv .pro-hint { margin-top: 12px; font-size: 10.5px; color: var(--faint); line-height: 1.6 }
+#zzv .pro-tabs { display: flex; gap: 6px; padding: 2px 0 10px; flex: 0 0 auto; border-bottom: 1px solid var(--bd); margin-bottom: 8px }
+#zzv .pro-tab { padding: 4px 10px; border-radius: 6px; font-size: 11.5px; color: var(--dim); cursor: pointer; border: 1px solid transparent; user-select: none }
+#zzv .pro-tab:hover { color: var(--fg) }
+#zzv .pro-tab.on { color: var(--fg); background: rgba(14,165,233,.12); border-color: rgba(14,165,233,.35) }
+#zzv .pro-tab .n { margin-left: 5px; font-size: 10px; color: var(--faint) }
 #zzv .pro-items { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px }
 #zzv .pitem { border: 1px solid var(--bd); border-radius: 8px; padding: 9px 11px; cursor: pointer; background: rgba(255,255,255,.02) }
 #zzv .pitem:hover { border-color: var(--accent); background: rgba(14,165,233,.08) }
@@ -396,6 +401,8 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 #zzv .pitem .pineed { font-size: 10px; padding: 2px 6px; border-radius: 8px; color: #06121f; background: var(--accent); font-weight: 600 }
 #zzv .pitem .pidone { font-size: 10px; color: #4ade80 }
 #zzv .pitem .pisum { margin-top: 5px; font-size: 11px; color: var(--dim); line-height: 1.5; white-space: pre-wrap; word-break: break-word }
+#zzv .pitem .pistept { margin-top: 6px; font-size: 10px; color: var(--faint) }
+#zzv .pitem .piverify { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--faint) }
 #zzv .pitem .pisteps { margin: 6px 0 0; padding-left: 20px; font-size: 11.5px; color: var(--dim); line-height: 1.6 }
 #zzv .pitem .pisteps li { margin: 1px 0 }
 #zzv .pitem.done { opacity: .55 }
@@ -411,6 +418,8 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 #zzv .pitem .pib.adp { color: #4ade80; border-color: rgba(74,222,128,.4) }
 #zzv .pitem .pib.adp:hover { background: rgba(74,222,128,.12) }
 #zzv .pitem .pib.ign:hover { background: rgba(120,120,130,.18) }
+#zzv .pitem .pib:disabled { opacity: .6; cursor: default }
+#zzv .pitem .pib:disabled:hover { background: transparent }
 #zzv .pro-empty { color: var(--faint); font-size: 12px; text-align: center; padding: 30px 12px; line-height: 1.7 }
 
 /* 检查进度：处理区顶部每个信息源的状态行，点行查看执行体流式详情 */

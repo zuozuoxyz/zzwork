@@ -131,9 +131,56 @@ const MIME_BY_EXT = {
 const PREVIEW_LIMIT = 50 * 1024 * 1024
 const notFound = () => new Response('not found', { status: 404 })
 
+// 外部 HTML/PDF 预览：用户显式打开任务目录外的文件时，只放行它所在目录的一小段 web 资源，
+// 避免 zzwork-file 变成一个可读取任意本地文件的通道。仅当前进程会话有效。
+const externalPreviewRoots = new Map()   // realpath(dir) -> allowedAt
+const EXTERNAL_PREVIEW_EXT = new Set([
+  '.html', '.htm', '.css', '.js', '.mjs', '.json', '.xml', '.svg',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp',
+  '.woff', '.woff2', '.ttf', '.otf', '.wasm',
+  '.mp4', '.webm', '.mp3', '.wav', '.pdf'
+])
+const EXTERNAL_ROOT_LIMIT = 80
+
+function allowExternalPreview(target) {
+  const abs = path.resolve(String(target || ''))
+  const st = fs.statSync(abs)
+  if (!st.isFile()) throw new Error('不是文件')
+  const ext = path.extname(abs).toLowerCase()
+  if (ext !== '.html' && ext !== '.htm' && ext !== '.pdf') throw new Error('只有 HTML/PDF 需要外部预览授权')
+  const real = fs.realpathSync(abs)
+  const dir = path.dirname(real)
+  externalPreviewRoots.set(dir, Date.now())
+  // 限制条目数量，防止长时间运行后无限增长
+  if (externalPreviewRoots.size > EXTERNAL_ROOT_LIMIT) {
+    const oldest = [...externalPreviewRoots.entries()].sort((a, b) => a[1] - b[1]).slice(0, externalPreviewRoots.size - EXTERNAL_ROOT_LIMIT)
+    for (const [k] of oldest) externalPreviewRoots.delete(k)
+  }
+  return { ok: true, root: dir }
+}
+
+function insideExternalPreviewRoot(real) {
+  for (const root of externalPreviewRoots.keys()) {
+    if (real === root || real.startsWith(root + path.sep)) return true
+  }
+  return false
+}
+// 跨源 iframe 里父页面读不到滚动位置：给预览的 HTML 尾部注入一段桥接脚本，
+// 由子页面把 scrollY 用 postMessage 报给父页面，并接收父页面的恢复指令。
+const PREVIEW_SCROLL_BRIDGE = Buffer.from(
+  '<script>(function(){var r=0;function s(){r=0;try{parent.postMessage({__zzpv:1,type:"scroll",y:window.scrollY||document.documentElement.scrollTop||0},"*")}catch(e){}}' +
+  'addEventListener("scroll",function(){if(!r)r=requestAnimationFrame(s)},{passive:true});' +
+  'addEventListener("message",function(e){var d=e.data||{};if(d&&d.__zzpv===1&&d.type==="restore"){window.scrollTo(0,Number(d.y)||0)}});' +
+  'try{parent.postMessage({__zzpv:1,type:"ready"},"*")}catch(e){}})();</script>', 'utf8')
+function injectPreviewBridge(rel, buf) {
+  if (!/\.html?$/i.test(rel)) return buf
+  try { return Buffer.concat([buf, PREVIEW_SCROLL_BRIDGE]) } catch { return buf }
+}
+
 // HTML/PDF 预览协议：zzwork-file://local/<路径>，以便页面里的相对 css/js/图片也走同一协议正常加载。
 // pathname 去掉前导 / 后按前缀路由：
 //   C:/dir/a.html            本地盘（相对资源同样走本协议）
+//   Users/me/dir/a.html      macOS/Linux 本地盘（前导 / 在 URL 构造时被去掉，这里补回）
 //   wsl$/Ubuntu/dir/a.html   WSL（经 UNC 由本地 fs 直接读）
 //   ssh/<envId>/dir/a.html   远程 SSH（经 SFTP 读原始字节）
 function mimeOf(p) {
@@ -147,7 +194,8 @@ async function servePreviewFile(rel) {
     let rp
     try { rp = assertRemoteInside('ssh://' + ssh[1] + ssh[2]) } catch { return new Response('forbidden', { status: 403 }) }
     try {
-      return new Response(await remotefs.readBuffer(rp.envId, rp.remotePath, PREVIEW_LIMIT), { headers })
+      const buf = await remotefs.readBuffer(rp.envId, rp.remotePath, PREVIEW_LIMIT)
+      return new Response(injectPreviewBridge(rp.remotePath, buf), { headers })
     } catch (e) {
       const msg = String((e && e.message) || e)
       if (/超过|too large|limit/.test(msg)) return new Response('too large', { status: 413 })
@@ -160,14 +208,23 @@ async function servePreviewFile(rel) {
     abs = '\\\\' + rel.replace(/^[\\/]+/, '').replace(/\//g, '\\')
   } else if (/^[a-zA-Z]:[\\/]/.test(rel)) {
     abs = path.resolve(rel)
+  } else if (process.platform !== 'win32') {
+    // macOS / Linux：URL 里前导 / 已去掉，补回后按绝对路径解析
+    abs = path.resolve('/', rel)
   } else {
     return notFound()
   }
-  if (!insideTaskRoot(abs)) return new Response('forbidden', { status: 403 })
-  const st = fs.statSync(abs)
+  let real = abs
+  if (!insideTaskRoot(abs)) {
+    // 任务目录外：必须是用户显式打开过的 HTML/PDF 所在目录，且只放行 web 资源后缀
+    try { real = fs.realpathSync(abs) } catch { return notFound() }
+    if (!insideExternalPreviewRoot(real)) return new Response('forbidden', { status: 403 })
+    if (!EXTERNAL_PREVIEW_EXT.has(path.extname(real).toLowerCase())) return new Response('forbidden', { status: 403 })
+  }
+  const st = fs.statSync(real)
   if (!st.isFile()) return notFound()
   if (st.size > PREVIEW_LIMIT) return new Response('too large', { status: 413 })
-  return new Response(fs.readFileSync(abs), { headers })
+  return new Response(injectPreviewBridge(rel, fs.readFileSync(real)), { headers })
 }
 
 // ---- 任务目录文件监听：磁盘改动后通知渲染层刷新文件树 / 重读已打开文件 ----
@@ -259,6 +316,7 @@ module.exports = {
       return require('./docExtract').extractText(abs)
     })
     ipcMain.handle('zz:fs:readFileExternal', (_e, p) => readFileExternal(p.path))
+    ipcMain.handle('zz:fs:allowPreview', (_e, p) => allowExternalPreview(p && p.path))
     ipcMain.handle('zz:fs:readBase64', (_e, p) => {
       if (parseRemotePath(p.path)) throw new Error('远程图片暂不支持预览')
       const abs = assertInside(p.path)

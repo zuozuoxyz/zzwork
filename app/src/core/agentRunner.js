@@ -612,8 +612,12 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
   // 新手指引的自动安装同理：用户要的是「自动装好」，不是逐项确认；必须人工做的步骤写进结论即可。
   const isBoard = !!(task && task.scope === 'board')
   const isOnboard = !!(task && task.scope === 'onboard')
-  if (isBoard || isOnboard) args.push('--disallowedTools', 'AskUserQuestion')
-  if (model) args.push('--model', String(model))
+  const isProactive = !!(task && task.scope === 'proactive')
+  const isOrchestrator = !!(task && task.scope === 'orchestrator')
+  if (isBoard || isOnboard || isProactive) args.push('--disallowedTools', 'AskUserQuestion')
+  // 模型名优先经 ANTHROPIC_MODEL env 下发（settings 注入）。新版 CLI 会校验 --model 是否在已知列表中，
+  // 自定义网关模型（如 DeepSeek-V4.1-Flash）走 --model 会报 [claude-code:unrecognized_model]。
+  if (model && !(envVars && envVars.ANTHROPIC_MODEL)) args.push('--model', String(model))
   if (env.kind !== 'local') {
     try {
       const { syncSkillsToEnv } = require('./envs')
@@ -770,6 +774,11 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
       const req = ev.request || {}
       if (req.subtype !== 'can_use_tool') return
       const rid = ev.request_id
+      // 总管必须前台等待子任务返回，不允许把 curl/命令丢到后台
+      if (isOrchestrator && req.tool_name === 'Bash' && req.input && req.input.run_in_background) {
+        writeControl(rid, { behavior: 'deny', message: '总管调用子任务必须前台等待结果，不允许 run_in_background。请以前台命令执行，并等所有子任务返回后再总结。' })
+        return
+      }
       if (req.tool_name === 'AskUserQuestion') {
         // 看板任务即使漏放（例如旧会话残留）也不阻塞：直接拒绝并提示把问题作为结论输出
         if (isBoard) {
@@ -779,6 +788,11 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
         // 新手指引安装：禁止逐项提问，按稳妥默认继续；必须人工完成的步骤留到最终结论
         if (isOnboard) {
           writeControl(rid, { behavior: 'deny', message: '新手指引的自动安装不接受交互式提问。请按最稳妥、可回退的默认方案继续安装；确实必须由用户手动完成的步骤（如网页授权/PAT），写进最终回复的「需要你完成」清单后结束本轮，不必等待回答。' })
+          return
+        }
+        // 主动任务：后台自动检查/核实，不能等待用户回答；不确定时把信息写进输出
+        if (isProactive) {
+          writeControl(rid, { behavior: 'deny', message: '主动任务是后台自动检查/核实，不接受交互式提问。请按只读方式继续核实；确实缺少信息时，把需要补充的信息写进输出的 reason/evidence 中，不要等待回答。' })
           return
         }
         if (!onAsk) { writeControl(rid, { behavior: 'deny', message: '当前无交互界面，无法询问用户。' }); return }

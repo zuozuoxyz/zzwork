@@ -86,7 +86,7 @@ export function openModal(opts) {
 
     const onKey = (e) => {
       if (e.key === 'Escape') { e.preventDefault(); close(null) }
-      else if (e.key === 'Enter' && !(e.target && e.target.tagName === 'TEXTAREA')) { e.preventDefault(); submit() }
+      else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && !(e.target && e.target.tagName === 'TEXTAREA')) { e.preventDefault(); submit() }
     }
 
     mask.addEventListener('mousedown', (e) => { if (e.target === mask) close(null) })

@@ -126,6 +126,7 @@ if (!app.requestSingleInstanceLock()) {
     try { require('./services/terminal').killAll() } catch {}
     try { require('./services/lsp').disposeAll() } catch {}
     try { require('./services/share').stopAll() } catch {}
+    try { require('./services/orchestrator').stop() } catch {}
   })
 
   app.on('window-all-closed', () => {

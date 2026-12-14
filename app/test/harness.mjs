@@ -162,6 +162,9 @@ export class App {
       ZZWORK_DB_PATH: path.join(this.sb.data, 'zzwork.db'),
       ZZWORK_TEST_AUTOCONFIRM: '1',
       ZZWORK_TEST_AUTH_NOBROWSER: '1',
+      // 自动全量检查会跑真实模型/CLI，回归测试里关掉，避免测试期间自己产生待办
+      ZZWORK_PROACTIVE_AUTO_DISABLE: '1',
+      ZZWORK_PROACTIVE_TRAIN_DISABLE: '1',
       ZZWORK_TEST_PICK_DIR: this.sb.pick,
       ZZWORK_TEST_PICK_FILE: this.sb.pickFile,
       ZZWORK_TEST_INSTALL_LOG: this.sb.installLog

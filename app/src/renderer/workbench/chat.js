@@ -318,7 +318,7 @@ export function initChatView() {
   const input = $('#chatInput')
   input.addEventListener('keydown', (e) => {
     if (mentionKey(e)) return
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault()
       send()
     }
@@ -591,7 +591,10 @@ export async function renderChat(id, sid) {
       ci.placeholder = '继续发送…（Enter 发送，Shift+Enter 换行）'
     }
     adoptTaskQueue()
-    messages = (next.messages || []).map((m) => ({ ...m, meta: parseMeta(m.meta) }))
+    const isOrch = !!(next.task && next.task.scope === 'orchestrator')
+    messages = (next.messages || [])
+      .map((m) => ({ ...m, meta: parseMeta(m.meta) }))
+      .filter((m) => !(isOrch && (m.kind || '') === 'aux' && /会话摘要|任务简介/.test(String((m.meta && m.meta.title) || ''))))
     // 本轮仍在跑：主进程给出快照（步骤/计划/待回答提问只在本轮内存里），重建进行中的气泡
     const live = next.live
     if (live && live.runId) {
@@ -1079,7 +1082,7 @@ export function messageHtml(m, opts = {}) {
       .join('')
     const textHtml = m.content ? `<div class="bub">${esc(m.content)}</div>` : ''
     const t = msgTime(m.created_at)
-    return `<div class="msg u">${textHtml}${imgs ? `<div class="ubatt">${imgs}</div>` : ''}${t ? `<span class="mtime">${esc(t)}</span>` : ''}</div>`
+    return `<div class="msg u" data-mid="${esc(m.id || '')}" data-run="${esc((m.meta && m.meta.runId) || m.run_id || '')}">${textHtml}${imgs ? `<div class="ubatt">${imgs}</div>` : ''}${t ? `<span class="mtime">${esc(t)}</span>` : ''}</div>`
   }
   if (m.pending) {
     return `<div class="msg a"><div class="pendthink"><span class="tspin"></span><span>思考中…</span></div></div>`
@@ -1095,7 +1098,7 @@ export function messageHtml(m, opts = {}) {
   if (t) footBits.push(esc(t))
   if (foot) footBits.push(foot)
   const footLine = footBits.length ? `<div class="turnfoot">${footBits.join(' · ')}</div>` : ''
-  return `<div class="msg a"><div class="parts">${renderParts(partsOf(m), streaming, plan)}</div>${footLine}</div>`
+  return `<div class="msg a" data-mid="${esc(m.id || '')}" data-run="${esc((m.meta && m.meta.runId) || m.run_id || '')}"><div class="parts">${renderParts(partsOf(m), streaming, plan)}</div>${footLine}</div>`
 }
 
 function diffFileHtml(f, i) {
@@ -1483,7 +1486,7 @@ export function handleEvent(ev) {
     } else if (ev.content) {
       const from = messages.length
       messages.push({
-        role: 'assistant', kind: 'text', content: ev.content, created_at: new Date().toISOString(),
+        id: ev.messageId, run_id: ev.runId, role: 'assistant', kind: 'text', content: ev.content, created_at: new Date().toISOString(),
         meta: {
           tokens: ev.tokens, parts: ev.parts, durationMs: ev.durationMs, plan: ev.plan || undefined,
           inputTokens: ev.inputTokens, outputTokens: ev.outputTokens, cachedTokens: ev.cachedTokens
@@ -1612,6 +1615,10 @@ function upsertTool(msg, st) {
 }
 
 function closeStreamMsg(msg, ev) {
+  // 补上落库后的真实消息 id / runId：流式占位气泡此前没有 id，
+  // 执行流等外部模块要靠 data-mid / data-run 把内容挂到这条回答后面。
+  if (ev && ev.messageId) msg.id = ev.messageId
+  if (ev && ev.runId) msg.run_id = ev.runId
   closeThinkPart(msg)
   for (const p of msg.parts || []) {
     if (p.t === 'tool' && p.status === 'running') {
@@ -1964,7 +1971,7 @@ function mentionKey(e) {
   }
   if (e.key === 'ArrowRight' || e.key === 'Tab') { e.preventDefault(); chooseEntry(mention.idx); return true }
   if (e.key === 'ArrowLeft') { e.preventDefault(); goUp(); return true }
-  if (e.key === 'Enter') { e.preventDefault(); confirmEntry(mention.idx); return true }
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); confirmEntry(mention.idx); return true }
   return false
 }
 

@@ -8,6 +8,25 @@ let monaco = null
 let editor = null
 let ready = null
 const models = new Map()   // path -> { model, saved, dirty }
+const viewStates = new Map()      // path -> Monaco view state（光标、选区、滚动）
+const previewScroll = new Map()   // path -> 预览滚动位置（Markdown/JSON/纯文本/HTML）
+
+// HTML 预览是跨源 iframe：由注入的桥接脚本上报/恢复滚动位置
+function onPreviewFrameMessage(e) {
+  const frame = document.querySelector('#pvFrame')
+  if (!frame || e.source !== frame.contentWindow) return
+  const p = frame.getAttribute('data-path')
+  const d = e.data
+  if (!p || !d || d.__zzpv !== 1) return
+  if (d.type === 'scroll') {
+    previewScroll.set(p, Number(d.y) || 0)
+  } else if (d.type === 'ready') {
+    const y = previewScroll.get(p)
+    if (!y) return
+    try { frame.contentWindow.postMessage({ __zzpv: 1, type: 'restore', y }, '*') } catch {}
+  }
+}
+try { window.addEventListener('message', onPreviewFrameMessage) } catch {}
 let hostObserver = null
 
 // 编辑器最左侧 git 行内改动装饰（VS Code 配色：新增绿 / 修改蓝 / 删除红）
@@ -94,6 +113,7 @@ const OFFICE_EXT = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp'])
 const LEGACY_EXT = new Set(['doc', 'xls', 'ppt'])
 const SOURCE_TOGGLE_KINDS = new Set(['html', 'md', 'json'])
 const WIN_PATH_RE = /^[a-zA-Z]:[\\/]/
+const POSIX_PATH_RE = /^\/(?!\/)/          // macOS / Linux 本地绝对路径（排除 \\wsl$ 这类 UNC）
 const WSL_PATH_RE = /^[\\/]{2}wsl/i
 const SSH_PATH_RE = /^ssh:\/\//i
 const previewFailed = new Set()   // 读取失败的图片退回源码，避免每次激活都重试
@@ -132,10 +152,13 @@ function viewKind(path, name) {
   if (previewFailed.has(p)) return ''
   const ext = extOf(name || p)
   if (IMAGE_EXT.has(ext) && !SSH_PATH_RE.test(p)) return 'image'
-  // HTML/PDF 用 iframe 走 zzwork-file 协议：本地盘、WSL(UNC)、SSH 均支持，且必须落在任务目录内
-  const iframeOk = WIN_PATH_RE.test(p) || WSL_PATH_RE.test(p) || SSH_PATH_RE.test(p)
-  if (HTML_EXT.has(ext) && iframeOk && isUnder(currentTaskPath(), p)) return 'html'
-  if (PDF_EXT.has(ext) && iframeOk && isUnder(currentTaskPath(), p)) return 'pdf'
+  // HTML/PDF 用 iframe 走 zzwork-file 协议：本地盘（Windows/macOS/Linux）、WSL(UNC)、SSH 均支持。
+  // 任务目录内直接预览；任务目录外的本地绝对路径（如 /tmp/report.html）先向主进程申请一次预览授权。
+  const iframeOk = WIN_PATH_RE.test(p) || POSIX_PATH_RE.test(p) || WSL_PATH_RE.test(p) || SSH_PATH_RE.test(p)
+  const underTask = isUnder(currentTaskPath(), p)
+  const localAbs = WIN_PATH_RE.test(p) || POSIX_PATH_RE.test(p)
+  if (HTML_EXT.has(ext) && iframeOk && (underTask || localAbs)) return 'html'
+  if (PDF_EXT.has(ext) && iframeOk && (underTask || localAbs)) return 'pdf'
   if (OFFICE_EXT.has(ext) && WIN_PATH_RE.test(p)) return 'office'
   if (LEGACY_EXT.has(ext)) return 'legacy'
   if (MD_EXT.has(ext)) return 'md'
@@ -211,7 +234,7 @@ async function openPreview(tab, kind) {
     host.innerHTML = `<div class="pvbar"><span class="nm">${ic('globe', 11)} ${esc(tab.name)}</span>
       <button class="btn sm" data-pv="reload">${ic('refresh-cw', 11)} 刷新</button>
       ${pvSourceBtn()}</div>
-      <iframe class="pvframe" id="pvFrame" sandbox="allow-scripts allow-same-origin allow-forms allow-modals" src="${esc(url)}"></iframe>`
+      <iframe class="pvframe" id="pvFrame" data-path="${esc(tab.path)}" sandbox="allow-scripts allow-same-origin allow-forms allow-modals" src="${esc(url)}"></iframe>`
     const frame = host.querySelector('#pvFrame')
     if (frame) frame.addEventListener('load', () => { frame.dataset.loaded = '1' })
     const reload = host.querySelector('[data-pv="reload"]')
@@ -264,6 +287,7 @@ async function openPreview(tab, kind) {
   }
   host.style.display = 'flex'
   ed.style.display = 'none'
+  restorePreviewScroll(tab.path)
   refreshIcons()
   return true
 }
@@ -587,8 +611,12 @@ export async function refreshActiveFromDisk() {
   const tab = state.fileTabs.find((t) => t.path === path)
   if (!tab || tab.virtual || tab.dirty) return false
   if (models.has(path)) return refreshEntryFromDisk(path, models.get(path), true)
-  await activate(path)
-  return true
+  // 预览类文件（md/html/pdf/图片…）没有 Monaco model。只有文件面板正开着时才原地重渲染；
+  // 用户正在 AI 对话里时不要在后台把面板切回文件，等用户自己切回 tab 时再加载。
+  if (state.pane !== 'file') return false
+  const kind = viewKind(path, tab.name)
+  if (!kind) return false
+  return openPreview(tab, kind)
 }
 
 function persistMemory(taskId) {
@@ -637,13 +665,55 @@ export async function openDiffTab(files, title) {
   await activate(path)
 }
 
+// 切换文件前记住当前文件的光标/滚动；切回来时恢复，避免每次都回到开头。
+function saveActiveView() {
+  const p = state.activeFile
+  if (!p) return
+  try {
+    if (editor) {
+      const entry = models.get(p)
+      if (entry && editor.getModel() === entry.model) {
+        const vs = editor.saveViewState()
+        if (vs) viewStates.set(p, vs)
+      }
+    }
+    const host = document.querySelector('#previewHost')
+    if (host && host.style.display !== 'none') {
+      const sc = host.querySelector('#mdView, #jsonView, .docview, .imgpane')
+      if (sc) previewScroll.set(p, sc.scrollTop || 0)
+    }
+  } catch {}
+}
+
+function restorePreviewScroll(path) {
+  const y = previewScroll.get(path)
+  if (!y) return
+  const apply = () => {
+    const host = document.querySelector('#previewHost')
+    const sc = host && host.querySelector('#mdView, #jsonView, .docview, .imgpane')
+    if (sc) sc.scrollTop = y
+  }
+  requestAnimationFrame(apply)
+  // Markdown 里的图片/高亮可能在首帧之后才撑开高度，延迟再校正一次
+  setTimeout(apply, 120)
+}
+
 export async function activate(path) {
+  saveActiveView()
   const tab = state.fileTabs.find((t) => t.path === path)
   if (!tab) return
   const kind = tab.virtual ? '' : viewKind(tab.path, tab.name)
   const mode = kind ? currentMode(tab, kind) : 'source'
   if (kind && mode === 'preview') {
-    if (await openPreview(tab, kind)) {
+    // 任务目录外的 HTML/PDF：先让主进程登记该文件所在目录，协议层才允许读取
+    let allowed = true
+    const root = currentTaskPath()
+    const underTask = !!root && isUnder(root, tab.path)
+    const localAbs = WIN_PATH_RE.test(tab.path) || POSIX_PATH_RE.test(tab.path)
+    if ((kind === 'html' || kind === 'pdf') && !underTask && localAbs) {
+      allowed = await fsapi('allowPreview', { path: tab.path }).then(() => true).catch(() => false)
+    }
+    if (allowed && await openPreview(tab, kind)) {
       state.activeFile = path
       showFilePane()
       hideFileBar()
@@ -672,6 +742,8 @@ export async function activate(path) {
     editor.setModel(entry.model)
     editor.layout()
     editor.focus()
+    const vs = viewStates.get(path)
+    if (vs) { try { editor.restoreViewState(vs) } catch {} }
     if (!tab.virtual) refreshGitDecorations(path, entry.model).catch(() => {})
   }
   showFilePane()
@@ -688,6 +760,8 @@ export async function closeFile(path) {
     try { entry.model.dispose() } catch {}
     models.delete(path)
   }
+  viewStates.delete(path)
+  previewScroll.delete(path)
   state.fileTabs = state.fileTabs.filter((t) => t.path !== path)
   persistMemory(state.taskId)
   if (state.activeFile === path) {
@@ -767,6 +841,8 @@ export function closeAllFiles(taskId) {
   clearGitDecorations()
   for (const [, entry] of models) { try { entry.model.dispose() } catch {} }
   models.clear()
+  viewStates.clear()
+  previewScroll.clear()
   hidePreview()
   hideFileBar()
   if (taskId) persistMemory(taskId)

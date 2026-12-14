@@ -10,6 +10,9 @@ export const state = {
   activeFile: null,
   inboxOpen: false,    // 需求便签 tab 是否打开（唯一）
   proactiveOpen: false, // 主动任务 tab 是否打开（唯一）
+  orchMode: false,      // AI 总管整屏模式（左侧会话/文件，右侧对话）
+  prevTaskId: null,     // 进入总管/笔记等内部页面前的普通任务，返回项目时恢复
+  orchLastTaskId: '',   // 上次查看的 AI 总管会话，重新点总管标签时恢复
   cardTabs: [],        // 看板卡片的对话标签 [{ id, name }]
   cardActive: null,    // 当前激活的卡片标签 id（决定 #cardChat 挂载哪张卡）
   boardCards: [],      // 看板卡片（short 任务，scope==='board'）
@@ -84,6 +87,14 @@ export function isProactiveTask(t) {
   if (t.scope === 'proactive' || t.type === 'proactive') return true
   const m = typeof t.meta === 'string' ? parseJSON(t.meta, {}) : (t.meta || {})
   return !!m.proactiveRole
+}
+
+// AI 总管 = 内部隐藏任务（项目顶部的调度对话），不出现在项目树/归档
+export function isOrchestratorTask(t) {
+  if (!t) return false
+  if (t.scope === 'orchestrator' || t.type === 'orchestrator') return true
+  const m = typeof t.meta === 'string' ? parseJSON(t.meta, {}) : (t.meta || {})
+  return m.orchestrator === true
 }
 
 export function parseJSON(s, dflt) {

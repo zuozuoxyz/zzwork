@@ -55,6 +55,7 @@
 
     <div class="body">
       <div class="ab" id="activitybar">
+        <button class="abi" id="abiOrch" title="对话 · 分发任务 / 汇总结果"><i data-lucide="sparkles" style="width:20px;height:20px"></i></button>
         <button class="abi on" data-view="projects" title="项目"><i data-lucide="folder-check" style="width:20px;height:20px"></i></button>
         <button class="abi" data-view="board" title="看板"><i data-lucide="kanban-square" style="width:20px;height:20px"></i></button>
         <button class="abi" data-view="notes" title="笔记"><i data-lucide="notebook" style="width:20px;height:20px"></i></button>
@@ -208,10 +209,11 @@
                 <i data-lucide="sparkles" style="width:13px;height:13px"></i>
                 <span class="t">信息源</span>
                 <span class="sp"></span>
-                <button class="btn sm" id="proTrainBtn" title="根据你的采纳/忽略记录更新偏好（写入主动任务 CLAUDE.md），让之后越跑越懂你"><i data-lucide="brain" style="width:13px;height:13px"></i><span id="proTrainLabel">更新偏好</span></button>
+                <button class="btn sm" id="proTrainBtn" title="每天会自动根据采纳/忽略记录更新偏好（写入主动任务 CLAUDE.md）；也可点此立即触发"><i data-lucide="brain" style="width:13px;height:13px"></i><span id="proTrainLabel">更新偏好</span></button>
                 <button class="btn sm" id="proCheckAllBtn"><i data-lucide="radar" style="width:13px;height:13px"></i><span id="proCheckAllLabel">检查全部</span></button>
               </div>
               <div class="pro-sources" id="proSources"></div>
+              <div class="pro-hint" id="proAutoHint"></div>
               <div class="pro-hint" id="proHint">连接 = 用对应 CLI 取「当前用户」并与登录用户比对，一致即连接成功。连接后「检查」会由执行体经 Skill 拉取并判断需要你处理的事项，落在右侧；点开在会话中确认后由执行体代你执行。</div>
             </div>
             <div class="prohdiv" id="proHDiv" title="拖动调整左右"></div>
@@ -224,6 +226,7 @@
                 <span class="hint" id="proCount"></span>
               </div>
               <div class="pro-progress" id="proProgress" hidden></div>
+              <div class="pro-tabs" id="proTabs"></div>
               <div class="pro-items" id="proItems"></div>
             </div>
           </div>
@@ -273,7 +276,22 @@
         </div>
 
         <div class="pane" id="pane-ai">
-          <div class="aiwrap"><div class="chatcol">
+          <div class="aiwrap">
+            <aside class="airail" id="aiRail" hidden>
+              <div class="orailhd">
+                <span>对话</span>
+                <button class="btn sm" id="orchNewSession" title="新建会话">＋ 会话</button>
+              </div>
+              <div class="orailsec sessions">
+                <div class="orailcap">会话</div>
+                <div class="orchsessions" id="orchSessions"></div>
+              </div>
+              <div class="orailsec files">
+                <div class="orailcap">文件</div>
+                <div class="orchfiles" id="orchFiles"></div>
+              </div>
+            </aside>
+            <div class="chatcol">
             <div class="ctop">
               <button class="ib" id="newSessionBtn" title="新建会话"><i data-lucide="plus" style="width:14px;height:14px"></i></button>
               <div class="chsess" id="aiSessionList"></div>
