@@ -1,6 +1,6 @@
 {
   "name": "zzwork",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "private": true,
   "description": "zzwork：任务工作台（Electron 独立应用）",
   "author": "zzwork <zzwork@users.noreply.github.com>",

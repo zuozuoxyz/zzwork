@@ -1594,7 +1594,8 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
     try {
       if (require('./browser').mcpConfig(task)) {
         extraParts.push([
-          '【内置浏览器】你可以用 zzwork-browser 工具直接操作一个对用户可见的浏览器窗口，帮用户查网页、填写网页表单或编辑在线文档。',
+          '【内置浏览器】浏览器是最后手段：优先用 API/Skill/CLI/WebFetch/文件工具；飞书文档、多维表格、任务等有对应 Skill 的，优先用 Skill，不要用浏览器。只有需要登录、点击、填表、编辑网页且其它方式不可行时才使用。',
+          '浏览器未开启时，系统会自动弹窗询问用户是否允许使用浏览器；用户同意后自动打开，不需要让用户手动打开。用户拒绝时改用其它方式，不要假装已经打开。',
           '工作方式：先 browser_open 打开网址；需要操作时先 browser_snapshot 读取页面，使用返回的元素 ref 执行 browser_click / browser_type；页面变化后重新 snapshot；需要确认布局或结果时 browser_screenshot。',
           '浏览器支持多标签页：browser_tabs 列出、browser_new_tab 新建、browser_switch_tab 切换、browser_close_tab 关闭；browser_open 传 newTab=true 可保留当前页。',
           '登录/扫码/验证码：不要猜测或编造账号密码。遇到登录页先 browser_focus 把窗口带给用户，请用户手动登录，再用 browser_wait 等待并重新 snapshot。',

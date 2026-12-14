@@ -1787,13 +1787,19 @@ async function updateMention() {
   renderMention()
 }
 
-// 可 @ 引用的其他任务（排除当前任务、看板短任务、笔记库与主动任务等内部隐藏任务）；按名称/简介过滤；work 在前、code 在后
+// 可 @ 引用的其他任务（排除当前任务、看板短任务、笔记库/主动任务/对话/新手指引等内部任务）；
+// 按名称/简介过滤；work 在前、code 在后。列表可滚动，不再只截前 12 个。
 function otherTaskItems(filter) {
   const f = String(filter || '').toLowerCase()
   const list = (state.tasks || [])
-    .filter((t) => t.id !== taskId && (t.scope || 'long') !== 'board' && t.scope !== 'proactive' && !isNotesVault(t))
+    .filter((t) => t.id !== taskId
+      && (t.scope || 'long') !== 'board'
+      && t.scope !== 'proactive'
+      && t.scope !== 'orchestrator'
+      && t.scope !== 'onboard'
+      && !isNotesVault(t))
     .filter((t) => !f || String(t.name || '').toLowerCase().includes(f) || String(t.brief || '').toLowerCase().includes(f))
-    .slice(0, f ? 14 : 12)
+    .slice(0, MENTION_MAX)
   const isCode = (t) => t.type === 'code'
   list.sort((a, b) => (isCode(a) ? 1 : 0) - (isCode(b) ? 1 : 0))
   return list.map((t) => ({
@@ -1864,8 +1870,9 @@ function renderRootMention() {
   const taskInner = []
   if (workRows.length) taskInner.push(`<div class="mgroup">work</div>${workRows.join('')}`)
   if (codeRows.length) taskInner.push(`<div class="mgroup">code</div>${codeRows.join('')}`)
+  const taskCount = workRows.length + codeRows.length
   const taskCol = `<div class="mcol">
-      <div class="mcolh">${ic('bot', 12)} 智能体</div>
+      <div class="mcolh">${ic('bot', 12)} 智能体<span class="mcoln" title="共 ${taskCount} 个可引用任务，可滚动查看">${taskCount}</span></div>
       <div class="mcollist">${taskInner.length ? taskInner.join('') : '<div class="mempty">无匹配任务</div>'}</div>
     </div>`
   return `<div class="mcols">${fileCol}${taskCol}</div>`

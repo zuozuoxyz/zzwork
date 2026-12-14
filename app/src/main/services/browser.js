@@ -22,6 +22,7 @@ let baseUrl = ''
 let token = ''
 let queue = Promise.resolve()
 let shellWait = null
+const pendingConfirms = new Map() // requestId -> { resolve, timer }
 
 const SHELL_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>zzwork 浏览器</title>
@@ -234,6 +235,53 @@ function notify() {
   state().then((s) => { try { main.webContents.send('zz:browser:event', s) } catch {} }).catch(() => {})
 }
 
+function browserOpen() {
+  return !!(browserWin && !browserWin.isDestroyed())
+}
+
+// 浏览器是最后手段：AI 调用浏览器工具时，先由用户在会话里确认是否允许使用。
+function askUseBrowser({ action, url, taskId }) {
+  const main = getMainWin && getMainWin()
+  if (!main || main.isDestroyed()) return Promise.resolve(false)
+  const requestId = crypto.randomBytes(8).toString('hex')
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { pendingConfirms.delete(requestId); resolve(false) }, 120000)
+    pendingConfirms.set(requestId, { resolve, timer })
+    try {
+      main.webContents.send('zz:browser:confirm', {
+        requestId,
+        action: action || '浏览器操作',
+        url: url || '',
+        taskId: taskId || ''
+      })
+    } catch {
+      clearTimeout(timer)
+      pendingConfirms.delete(requestId)
+      resolve(false)
+    }
+  })
+}
+
+async function ensureBrowser(opts = {}) {
+  if (browserOpen()) return true
+  const ok = await askUseBrowser(opts)
+  if (!ok) {
+    const e = new Error('用户未同意使用浏览器')
+    e.denied = true
+    throw e
+  }
+  await focusWindow(opts.taskId || ownerTaskId, { create: true })
+  return true
+}
+
+// 内部兜底：浏览器必须已由用户确认打开；不在这里创建窗口
+function requireBrowser() {
+  if (browserOpen()) return
+  const e = new Error('浏览器未开启')
+  e.needUserConfirm = true
+  throw e
+}
+
 function ensureWindow() {
   if (browserWin && !browserWin.isDestroyed()) return browserWin
   shellWait = null
@@ -311,6 +359,7 @@ function showWindow({ inactive = true } = {}) {
 }
 
 async function shellEval(js) {
+  requireBrowser()
   const w = ensureWindow()
   if (!shellWait) {
     shellWait = (async () => {
@@ -343,8 +392,9 @@ async function shellTabs() {
 }
 
 async function activeGuest() {
+  requireBrowser()
   let id = 0
-  try { id = Number(await shellEval('window.__zzb.activeWc()')) || 0 } catch {}
+  try { id = Number(await shellEval('window.__zzb.activeWc()')) || 0 } catch (e) { if (e && e.needUserConfirm) throw e }
   if (!id) {
     // 没有标签页时补一个空白页
     try { await shellEval("window.__zzb.open('about:blank', { newTab: true })") } catch {}
@@ -728,14 +778,19 @@ async function reload() {
   return { ok: true, ...(await state()) }
 }
 
-async function focusWindow() {
+async function focusWindow(taskId, opts = {}) {
+  // 只有用户点击标题栏按钮才允许创建浏览器；AI 的 browser_focus 只能聚焦已打开的窗口
+  if (!browserOpen() && opts.create === false) requireBrowser()
   const w = ensureWindow()
+  if (taskId) ownerTaskId = String(taskId)
   await shellEval('window.__zzb.state()')
   try { w.show(); w.focus() } catch {}
+  notify()
   return { ok: true, ...(await state()) }
 }
 
 async function actionOpen(body) {
+  requireBrowser()
   const url = normalizeUrl(body && body.url)
   showWindow({ inactive: true })
   ownerTaskId = String((body && body.taskId) || ownerTaskId || '')
@@ -750,11 +805,13 @@ async function actionSnapshot() {
 }
 
 async function actionTabs() {
+  requireBrowser()
   showWindow({ inactive: true })
   return { ok: true, ...(await state()) }
 }
 
 async function actionNewTab(body) {
+  requireBrowser()
   showWindow({ inactive: true })
   const raw = String((body && body.url) || '').trim()
   const url = !raw || raw === 'about:blank' ? 'about:blank' : normalizeUrl(raw)
@@ -764,6 +821,7 @@ async function actionNewTab(body) {
 }
 
 async function actionSwitchTab(body) {
+  requireBrowser()
   const id = String((body && body.id) || '')
   if (!id) throw new Error('缺少标签页 id')
   const r = await shellEval(`window.__zzb.activate(${JSON.stringify(id)})`)
@@ -774,6 +832,7 @@ async function actionSwitchTab(body) {
 }
 
 async function actionCloseTab(body) {
+  requireBrowser()
   const id = String((body && body.id) || '')
   if (!id) throw new Error('缺少标签页 id')
   const ok = await shellEval(`window.__zzb.close(${JSON.stringify(id)})`)
@@ -812,8 +871,35 @@ function enqueue(fn) {
   return p
 }
 
+const ACTION_LABELS = {
+  '/open': '打开网页',
+  '/snapshot': '读取网页内容',
+  '/tabs': '查看浏览器标签页',
+  '/tab/new': '新建标签页',
+  '/tab/switch': '切换标签页',
+  '/tab/close': '关闭标签页',
+  '/click': '点击网页元素',
+  '/type': '填写网页内容',
+  '/press': '操作网页',
+  '/scroll': '滚动网页',
+  '/screenshot': '截取网页',
+  '/back': '网页后退',
+  '/forward': '网页前进',
+  '/reload': '刷新网页',
+  '/focus': '显示浏览器',
+  '/wait': '等待网页'
+}
+
 async function route(pathname, body, taskId) {
   if (taskId) ownerTaskId = String(taskId)
+  // 除查询状态外，所有浏览器操作都先征得用户同意；用户拒绝则整个操作不执行
+  if (pathname !== '/state') {
+    await ensureBrowser({
+      action: ACTION_LABELS[pathname] || '浏览器操作',
+      url: body && body.url,
+      taskId
+    })
+  }
   switch (pathname) {
     case '/state': return { ok: true, ...(await state()) }
     case '/open': return actionOpen(body)
@@ -833,7 +919,7 @@ async function route(pathname, body, taskId) {
     case '/back': return back()
     case '/forward': return forward()
     case '/reload': return reload()
-    case '/focus': return focusWindow()
+    case '/focus': return focusWindow(ownerTaskId, { create: false })
     case '/wait': {
       const ms = Math.max(0, Math.min(30000, Number(body.ms) || 1000))
       await sleep(ms)
@@ -859,7 +945,12 @@ function startServer() {
     }).then((r) => {
       sendJson(res, 200, { ...(r || {}), ok: r && r.ok !== false })
     }).catch((e) => {
-      sendJson(res, 200, { ok: false, error: (e && e.message) || String(e) })
+      sendJson(res, 200, {
+        ok: false,
+        error: (e && e.message) || String(e),
+        needUserConfirm: !!(e && e.needUserConfirm),
+        denied: !!(e && e.denied)
+      })
     })
   })
   server.on('error', (e) => console.error('[zzwork] 浏览器服务异常：' + e.message))
@@ -909,7 +1000,16 @@ function mcpConfig(task) {
 function register(ipcMain, getWin) {
   getMainWin = typeof getWin === 'function' ? getWin : () => null
   ipcMain.handle('zz:browser:state', () => state())
-  ipcMain.handle('zz:browser:focus', () => focusWindow())
+  ipcMain.handle('zz:browser:focus', (_e, p) => focusWindow(p && p.taskId, { create: true }))
+  ipcMain.handle('zz:browser:confirmResult', (_e, p) => {
+    const requestId = String((p && p.requestId) || '')
+    const rec = requestId ? pendingConfirms.get(requestId) : null
+    if (!rec) return false
+    pendingConfirms.delete(requestId)
+    try { clearTimeout(rec.timer) } catch {}
+    rec.resolve(!!(p && p.allow))
+    return true
+  })
   ipcMain.handle('zz:browser:close', () => {
     if (browserWin && !browserWin.isDestroyed()) browserWin.close()
     return true

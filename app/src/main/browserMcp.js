@@ -35,11 +35,16 @@ function call(pathname, body) {
         let json = null
         try { json = JSON.parse(text) } catch {}
         if (!json) return reject(new Error('浏览器服务返回异常：' + text.slice(0, 300)))
-        if (json.ok === false) return reject(new Error(json.error || '浏览器操作失败'))
+        if (json.ok === false) {
+          const err = new Error(json.error || '浏览器操作失败')
+          err.needUserConfirm = !!json.needUserConfirm
+          err.denied = !!json.denied
+          return reject(err)
+        }
         resolve(json)
       })
     })
-    req.setTimeout(65000, () => { try { req.destroy(new Error('浏览器操作超时')) } catch {} })
+    req.setTimeout(180000, () => { try { req.destroy(new Error('浏览器操作超时')) } catch {} })
     req.on('error', reject)
     req.end(data)
   })
@@ -91,7 +96,7 @@ function fmtSnapshot(s) {
 const TOOLS = [
   {
     name: 'browser_open',
-    description: '在 zzwork 内置浏览器中打开一个 http/https 网页（浏览器窗口对用户可见）。默认在当前标签页打开；需要保留当前页面时传 newTab=true。返回页面标题、标签页列表、可交互元素 ref 和可见文本。',
+    description: '在 zzwork 内置浏览器中打开一个 http/https 网页。浏览器是最后手段：优先用 API/Skill/WebFetch/CLI；只有确实需要登录、点击、填表或编辑网页时才用。浏览器未开启时，zzwork 会自动弹窗询问用户是否允许使用浏览器；用户同意后自动打开，不要要求用户手动打开。默认在当前标签页打开；需要保留当前页面时传 newTab=true。返回页面标题、标签页列表、可交互元素 ref 和可见文本。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -189,7 +194,7 @@ const TOOLS = [
   },
   {
     name: 'browser_focus',
-    description: '把浏览器窗口带到前台并返回当前页面快照。需要用户手动登录、扫码或接管页面时使用，然后可 browser_wait 等待用户操作。',
+    description: '把浏览器窗口带到前台并返回当前页面快照。需要用户手动登录、扫码或接管页面时使用，然后可 browser_wait 等待用户操作。浏览器未开启时会先弹窗询问用户是否允许使用浏览器。',
     inputSchema: { type: 'object', properties: {} }
   },
   {
@@ -325,6 +330,15 @@ rl.on('line', (line) => {
     return runTool(name, args).then((r) => {
       respond(id, { content: r.content || [{ type: 'text', text: r.text || '' }] })
     }).catch((e) => {
+      if (e && e.denied) {
+        return respond(id, {
+          content: [{ type: 'text', text: '用户没有同意使用浏览器。请改用 API/Skill/WebFetch 等其它方式；如果确实必须用浏览器，先向用户说明为什么其它方式不可行，再询问是否允许。' }],
+          isError: false
+        })
+      }
+      if (e && e.needUserConfirm) {
+        return respond(id, { content: [{ type: 'text', text: e.message || '浏览器未开启。' }], isError: false })
+      }
       respond(id, { content: [{ type: 'text', text: '操作失败：' + ((e && e.message) || e) }], isError: true })
     })
   }

@@ -312,6 +312,7 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 #zzv #chatMention .mcol + .mcol { border-left: 1px solid var(--bd); padding-left: 4px }
 #zzv #chatMention .mcolh { flex: 0 0 auto; display: flex; align-items: center; gap: 5px;
   padding: 3px 7px 5px; font-size: 10px; text-transform: uppercase; letter-spacing: .4px; color: var(--faint) }
+#zzv #chatMention .mcoln { margin-left: auto; letter-spacing: 0; font-variant-numeric: tabular-nums }
 #zzv #chatMention .mcollist { flex: 1 1 auto; min-height: 0; overflow: auto }
 #zzv #chatMention .mgroup { padding: 5px 8px 1px; font-size: 9.5px; text-transform: uppercase;
   letter-spacing: .5px; color: var(--faint); font-weight: 600 }

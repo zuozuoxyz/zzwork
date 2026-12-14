@@ -1,5 +1,5 @@
 // 渲染层入口：启动、数据装载、视图路由
-import { $, $$, refreshIcons } from './lib/ui.js'
+import { $, $$, esc, refreshIcons } from './lib/ui.js'
 import { invoke, store, dialog, env as envApi, fsapi, notes as notesApi } from './lib/api.js'
 import { toast } from './components/toast.js'
 import { state, on, emit, activeTask, isArchived, isNotesVault, isOrchestratorTask } from './lib/state.js'
@@ -725,6 +725,61 @@ function hideBootSplash() {
   setTimeout(() => { try { s.remove() } catch {} }, 400)
 }
 
+// 浏览器使用确认：AI 需要浏览器时在会话里询问用户，而不是直接打开或让用户手动开
+function initBrowserConfirm() {
+  const queue = []
+  let showing = false
+  const showNext = () => {
+    if (showing) return
+    const p = queue.shift()
+    if (!p) return
+    const host = document.getElementById('modal-host')
+    if (!host) return
+    showing = true
+    const mask = document.createElement('div')
+    mask.className = 'zz-modal-mask'
+    const action = String(p.action || '浏览器操作')
+    const url = String(p.url || '')
+    mask.innerHTML = `<div class="zz-modal browser-need-modal" role="dialog" aria-label="使用浏览器">
+      <div class="mt">使用浏览器完成操作？</div>
+      <div class="mn">AI 判断这个操作需要浏览器才能完成，其它方式不可行：</div>
+      <div class="browser-need-action">${esc(action)}</div>
+      ${url ? `<div class="browser-need-url">${esc(url)}</div>` : ''}
+      <div class="mbtns">
+        <button class="btn" data-act="deny">不用浏览器</button>
+        <button class="btn pri" data-act="allow">使用浏览器</button>
+      </div>
+    </div>`
+    let closed = false
+    const close = (allow) => {
+      if (closed) return
+      closed = true
+      document.removeEventListener('keydown', onKey, true)
+      try { mask.remove() } catch {}
+      showing = false
+      invoke('browser', 'confirmResult', { requestId: p.requestId, allow }).catch(() => {})
+      setTimeout(showNext, 80)
+    }
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      close(false)
+    }
+    mask.querySelector('[data-act="deny"]').addEventListener('click', () => close(false))
+    mask.querySelector('[data-act="allow"]').addEventListener('click', () => close(true))
+    mask.addEventListener('mousedown', (e) => { if (e.target === mask) close(false) })
+    document.addEventListener('keydown', onKey, true)
+    host.appendChild(mask)
+  }
+  try {
+    window.zzwork.on('browser:confirm', (p) => {
+      if (!p) return
+      queue.push(p)
+      showNext()
+    })
+  } catch {}
+}
+
 async function boot() {
   // 首帧只画开屏遮罩，交互被冻结的这段时间用户看到的是加载动画而非不可操作的界面
   await nextFrame()
@@ -741,6 +796,7 @@ async function boot() {
     initOrchestratorView()
     initInboxView()
     initProactiveView()
+    initBrowserConfirm()
     initBoardView()
     initNotesView()
     initTerminalView()
