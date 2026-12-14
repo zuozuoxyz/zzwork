@@ -1,5 +1,7 @@
 // 环境服务：Skills/MCP 扫描入库、执行体探测/安装、连接测试、WSL 发行版
 const fs = require('fs')
+const os = require('os')
+const path = require('path')
 const { exec, execFile } = require('child_process')
 const { scanSkills, scanSkillsRemote, scanMcp, listWslDistros, clearCache, GLOBAL_ENV, skillsRoot, skillRoots, globalMcpPath, parseRemotePath } = require('../../core/envs')
 const { detectAgentVersions, clearDetectCache, KNOWN_AGENTS, envPathShell } = require('../../core/agentRunner')
@@ -7,6 +9,7 @@ const { runRemote } = require('../../core/sshconn')
 const remotefs = require('./remotefs')
 const secrets = require('./secrets')
 const { getStore } = require('./store')
+const nodeRuntime = require('./nodeRuntime')
 
 function sshKey(envId) { return 'zzwork.ssh.' + envId }
 // 远端 posix 路径 -> 本应用可路由的方案路径（SSH: ssh://id/path；WSL: UNC）
@@ -167,6 +170,99 @@ async function detect(envDesc) {
   return { ids, list }
 }
 
+// 本机 npm 解析：GUI 启动的 Electron 往往拿不到用户 shell 里的 nvm/fnm/homebrew PATH，
+// 直接 exec('npm ...') 会报 /bin/sh: npm: command not found。这里主动找一遍常见安装位置，
+// 再退回登录 shell 的 command -v npm。
+let npmCache = { at: 0, path: '' }
+function npmCandidatePaths() {
+  const home = os.homedir()
+  const out = []
+  const add = (p) => { if (p) out.push(p) }
+  const scan = (root, sub) => {
+    try {
+      for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+        if (d.isDirectory()) add(path.join(root, d.name, sub, process.platform === 'win32' ? 'npm.cmd' : 'npm'))
+      }
+    } catch {}
+  }
+  if (process.platform === 'win32') {
+    if (process.env.APPDATA) add(path.join(process.env.APPDATA, 'npm', 'npm.cmd'))
+    for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']]) {
+      if (base) add(path.join(base, 'nodejs', 'npm.cmd'))
+    }
+  } else {
+    for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+      if (dir) add(path.join(dir, 'npm'))
+    }
+    for (const base of [
+      path.join(home, '.local', 'node', 'bin'),
+      path.join(home, '.local', 'bin'),
+      path.join(home, '.npm-global', 'bin'),
+      path.join(home, '.volta', 'bin'),
+      path.join(home, 'Library', 'pnpm'),
+      path.join(home, '.local', 'share', 'pnpm'),
+      path.join(home, '.asdf', 'shims'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin'
+    ]) add(path.join(base, 'npm'))
+    try { add(path.join(nodeRuntime.managedDir(), 'bin', 'npm')) } catch {}
+    scan(path.join(home, '.nvm', 'versions', 'node'), 'bin')
+    scan(path.join(home, 'Library', 'Application Support', 'fnm', 'node-versions'), 'installation/bin')
+    scan(path.join(home, '.local', 'share', 'fnm', 'node-versions'), 'installation/bin')
+  }
+  return [...new Set(out.filter(Boolean))]
+}
+function npmWorks(p) {
+  return new Promise((resolve) => {
+    if (!p) return resolve(false)
+    if (p !== 'npm' && p !== 'npm.cmd' && !fs.existsSync(p)) return resolve(false)
+    const done = (err, stdout) => resolve(!err && !!String(stdout || '').trim())
+    if (process.platform === 'win32') {
+      exec(`"${p}" --version`, { timeout: 4000, windowsHide: true }, done)
+    } else {
+      execFile(p, ['--version'], { timeout: 4000, windowsHide: true }, done)
+    }
+  })
+}
+function shellNpm() {
+  return new Promise((resolve) => {
+    if (process.platform === 'win32') return resolve('')
+    const shell = process.env.SHELL || '/bin/zsh'
+    const run = (flag) => new Promise((res) => {
+      execFile(shell, [flag, 'command -v npm'], { timeout: 6000, windowsHide: true, maxBuffer: 256 * 1024 }, (err, stdout) => {
+        if (err) return res('')
+        const lines = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        const hit = [...lines].reverse().find((s) => /(^|\/)npm$/.test(s) || /npm\.cmd$/i.test(s))
+        res(hit && hit !== 'npm' ? hit : '')
+      })
+    })
+    run('-lc').then((p) => p || run('-lic')).then(resolve).catch(() => resolve(''))
+  })
+}
+async function resolveNpm() {
+  if (npmCache.path && Date.now() - npmCache.at < 60 * 1000) return npmCache.path
+  let found = ''
+  for (const p of npmCandidatePaths()) {
+    if (await npmWorks(p)) { found = p; break }
+  }
+  if (!found) found = await shellNpm()
+  if (!found && await npmWorks('npm')) found = 'npm'
+  // 未找到时不缓存，用户装好 Node 后点重试应立即重新探测
+  npmCache = found ? { at: Date.now(), path: found } : { at: 0, path: '' }
+  return found
+}
+
+// 给安装向导用：系统已有 Node/npm 就不提示自动安装（不只看 zzwork 托管的那份）
+async function nodeStatus() {
+  const npm = await resolveNpm()
+  if (!npm) return { ok: false, npm: '', managed: nodeRuntime.installedDir() }
+  let dir = ''
+  try {
+    dir = (npm === 'npm' || npm === 'npm.cmd') ? '' : (process.platform === 'win32' ? path.dirname(npm) : path.dirname(path.dirname(npm)))
+  } catch {}
+  return { ok: true, npm, dir, managed: nodeRuntime.installedDir() }
+}
+
 // 一键安装：npm 全局安装（本机 / WSL / SSH）；包名只来自白名单
 // 远端必须用补全后的 PATH：裸 sh -lc 会落到系统旧版 node（如 Ubuntu 的 v10）且全局目录通常无写权限
 const NODE_ENV_HINT = /EACCES|Unsupported engine|Not compatible with your version of node/i
@@ -201,7 +297,7 @@ function posixProxyPrefix(proxy) {
   const q = p.replace(/'/g, "'\\''")
   return `export HTTP_PROXY='${q}' HTTPS_PROXY='${q}' http_proxy='${q}' https_proxy='${q}' npm_config_proxy='${q}' npm_config_https_proxy='${q}'; `
 }
-function installAttempt(env, base, proxy) {
+async function installAttempt(env, base, proxy) {
   if (env.kind === 'ssh') {
     if (!env.config.host) return Promise.resolve({ ok: false, code: 1, output: 'SSH 主机名无效' })
     return runRemote(env, env.secret, posixProxyPrefix(proxy) + envPathShell(base), 300000).then((r) => {
@@ -222,13 +318,27 @@ function installAttempt(env, base, proxy) {
         })
     })
   }
+  const npm = await resolveNpm()
+  if (!npm) {
+    return installResult(false, 'npm_missing', [
+      '未检测到 Node.js/npm（/bin/sh: npm: command not found）。',
+      '请先安装 Node.js 22 或更高版本：',
+      '- 推荐用 nvm/fnm 安装，或从 https://nodejs.org/ 下载安装包',
+      '- 安装后在终端执行 npm -v 确认可用，再回到这里重试',
+      '如果 Node 已安装但仍报错，请确认它已加入当前用户的 PATH（nvm 需要写入 shell 配置）。'
+    ].join('\n'))
+  }
+  const cmd = base.replace(/^npm\b/, `"${npm.replace(/"/g, '\\"')}"`)
+  const npmDir = (npm === 'npm' || npm === 'npm.cmd') ? '' : path.dirname(npm)
   const penv = proxyEnv(proxy)
+  const childEnv = { ...process.env, ...(penv || {}) }
+  if (npmDir) childEnv.PATH = npmDir + path.delimiter + (process.env.PATH || '')
   return new Promise((resolve) => {
-    exec(base, {
+    exec(cmd, {
       timeout: 300000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
-      ...(penv ? { env: { ...process.env, ...penv } } : {})
+      env: childEnv
     }, (err, stdout, stderr) => {
-      if (!err) clearDetectCache()
+      if (!err) { clearDetectCache(); npmCache = { at: 0, path: '' } }
       resolve(installResult(!err, err ? (err.code || 1) : 0, String(stdout || '') + String(stderr || '')))
     })
   })
@@ -243,7 +353,7 @@ function installWithRetry(envDesc, agentId, proxy, tag = '', isUpdate = false) {
   const base = `npm install -g ${pkg}${tag}`
   const px = String(proxy || '').trim()
   return installAttempt(env, base, '').then(async (r) => {
-    if (r.ok || !px) return r
+    if (r.ok || !px || r.code === 'npm_missing') return r
     const r2 = await installAttempt(env, base, px)
     if (r2.ok) return r2
     return { ...r2, output: (String(r2.output || '') + '\n\n已用代理 ' + px + ' 重试，仍失败。').slice(-4000) }
@@ -354,10 +464,14 @@ module.exports = {
   homeDir,
   sshKey,
   register(ipcMain) {
+    // 上次自动安装的 Node：启动时先补进 PATH，后面的探测/安装/执行体启动都能用
+    try { nodeRuntime.applyInstalledPath() } catch {}
     ipcMain.handle('zz:env:scan', (_e, p) => scan(p || {}))
     ipcMain.handle('zz:env:detect', (_e, p) => detect(p || {}))
     ipcMain.handle('zz:env:test', (_e, p) => testConnection(buildEnv(p || {})))
     ipcMain.handle('zz:env:install', (_e, p) => install(p || {}, p && p.agentId, { proxy: p && p.proxy }))
+    ipcMain.handle('zz:env:nodeStatus', () => nodeStatus())
+    ipcMain.handle('zz:env:installNode', (_e, p) => nodeRuntime.install({ proxy: p && p.proxy }))
     ipcMain.handle('zz:env:update', (_e, p) => update(p || {}, p && p.agentId, { proxy: p && p.proxy }))
     ipcMain.handle('zz:env:latest', (_e, p) => latestVersions(p || {}))
     ipcMain.handle('zz:env:wsl', () => listWslDistros())

@@ -124,7 +124,38 @@ function ensureZcodeProvider(cjsPath) {
 
 // 返回绝对路径（.exe/.cmd 或 .cjs/.js）；找不到返回 ''
 async function findAgentExe(id) {
-  if (process.platform !== 'win32') return ''
+  if (process.platform !== 'win32') {
+    // macOS/Linux GUI 启动时 PATH 可能只有系统目录：补查 npm 全局 bin / nvm / fnm / volta 等位置
+    const a = KNOWN_AGENTS.find((x) => x.id === id)
+    const name = (a && a.cmd) || id
+    const home = os.homedir()
+    const cands = []
+    const add = (p) => { try { if (p && fs.existsSync(p)) cands.push(p) } catch {} }
+    for (const dir of String(process.env.PATH || '').split(path.delimiter)) add(path.join(dir, name))
+    for (const base of [
+      path.join(home, '.local', 'node', 'bin'),
+      path.join(home, '.local', 'bin'),
+      path.join(home, '.npm-global', 'bin'),
+      path.join(home, '.volta', 'bin'),
+      path.join(home, 'Library', 'pnpm'),
+      path.join(home, '.local', 'share', 'pnpm'),
+      path.join(home, '.asdf', 'shims'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin'
+    ]) add(path.join(base, name))
+    for (const [root, sub] of [
+      [path.join(home, '.nvm', 'versions', 'node'), 'bin'],
+      [path.join(home, 'Library', 'Application Support', 'fnm', 'node-versions'), 'installation/bin'],
+      [path.join(home, '.local', 'share', 'fnm', 'node-versions'), 'installation/bin']
+    ]) {
+      try {
+        for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+          if (d.isDirectory()) add(path.join(root, d.name, sub, name))
+        }
+      } catch {}
+    }
+    return newestByMtime(cands)
+  }
   if (id === 'codex') {
     const cands = []
     const binBase = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin') : ''
@@ -167,7 +198,19 @@ async function findAgentExe(id) {
       }
     }
   }
-  return ''
+  // npm 全局安装的 CLI：PATH 里可能没有 npm 全局 bin
+  const a = KNOWN_AGENTS.find((x) => x.id === id)
+  const name = (a && a.cmd) || id
+  const cands = []
+  const add = (p) => { try { if (p && fs.existsSync(p)) cands.push(p) } catch {} }
+  for (const base of [
+    process.env.APPDATA && path.join(process.env.APPDATA, 'npm'),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'nodejs'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs')
+  ]) {
+    for (const ext of ['.cmd', '.exe']) add(path.join(base, name + ext))
+  }
+  return newestByMtime(cands)
 }
 
 // 非交互启动参数：部分 CLI 需要子命令；未在 PATH 时用绝对路径（.cjs 用 node 运行）
@@ -390,7 +433,11 @@ async function detectAgentVersions(env, force) {
         // PATH 上没有：查应用内自装 / GUI 应用随附 CLI 的常见位置
         const exe = await findAgentExe(a.id)
         if (!exe) return null
-        const probe = /\.(c?js)$/i.test(exe) ? `node "${exe}" --version` : `"${exe}" --version`
+        let probe = /\.(c?js)$/i.test(exe) ? `node "${exe}" --version` : `"${exe}" --version`
+        // 非 Windows 的 CLI 多为 #!/usr/bin/env node：把同目录补进 PATH，nvm/fnm 安装也能探测
+        if (process.platform !== 'win32' && !/\.(c?js)$/i.test(exe)) {
+          probe = `env PATH=${posixQuote(path.dirname(exe) + ':' + (process.env.PATH || ''))} ${posixQuote(exe)} --version`
+        }
         const ver = await sh(probe, 12000)
         return ver && ver.trim() ? [a.id, ver.trim()] : null
       }))
@@ -846,6 +893,14 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
   }
 
   const extraEnv = Object.entries(envVars || {})
+  // GUI 启动的应用 PATH 可能没有 npm/nvm 全局 bin：本机把 claude 解析成绝对路径，
+  // 并把同目录（node 所在目录）补进 PATH，保证 shebang #!/usr/bin/env node 能找到 node。
+  let localClaude = 'claude'
+  let localClaudeDir = ''
+  if (env.kind === 'local' && !(await commandExists('claude'))) {
+    const exe = await findAgentExe('claude-code')
+    if (exe) { localClaude = exe; localClaudeDir = path.dirname(exe) }
+  }
   if (env.kind === 'wsl') {
     const line = envPathShell(`claude ${args.map(posixQuote).join(' ')}`, extraEnv)
     child = spawn('wsl.exe', ['-d', env.distro, '--cd', env.unixPath, '--', 'sh', '-c', line], { windowsHide: true })
@@ -856,9 +911,10 @@ async function runClaude({ task, prompt, meta, selection, systemExtra, model, en
   } else {
     // Windows 本机：npm shim 需要走 shell；stdin 传 prompt 避开引号地狱
     const childEnv = { ...process.env, ...(envVars || {}) }
+    if (localClaudeDir) childEnv.PATH = localClaudeDir + path.delimiter + (childEnv.PATH || '')
     const gitBash = detectGitBash()
     if (gitBash && !childEnv.CLAUDE_CODE_GIT_BASH_PATH) childEnv.CLAUDE_CODE_GIT_BASH_PATH = gitBash
-    child = spawnCommand('claude', args, { cwd: task.path, windowsHide: true, env: childEnv })
+    child = spawnCommand(localClaude, args, { cwd: task.path, windowsHide: true, env: childEnv })
   }
 
   let finished = false

@@ -5,6 +5,7 @@ import { state, on } from '../lib/state.js'
 import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 import { reloadProviders, reloadModels, reloadEnvs } from '../lib/data.js'
 import { toast } from '../components/toast.js'
+import { openModal } from '../components/modal.js'
 
 const PROXY_KEY = 'net:proxy'
 const PROVIDER_KEY = (pid) => 'zzwork.key.provider.' + pid
@@ -318,7 +319,48 @@ async function submitAgents() {
   const nameOf = (id) => ((cur.agentDefs || []).find((d) => d.id === id) || {}).name || id
   cur.busy = true
   if (next) { next.disabled = true; next.textContent = '安装中…' }
+  if (errEl) errEl.hidden = true
   try {
+    if (toInstall.length) {
+      // 先确认本机有 Node/npm；缺失时询问用户是否自动安装，装好后会加入应用 PATH
+      let ns = null
+      try { ns = await envApi('nodeStatus') } catch {}
+      if (!ns || !ns.ok) {
+        const ok = await openModal({
+          title: '需要先安装 Node.js',
+          note: '安装执行体需要 Node.js 22+，当前没有检测到可用的 Node/npm。是否由 zzwork 自动下载并安装 Node.js？安装到应用数据目录，不会修改系统环境。也可以稍后手动从 https://nodejs.org/ 安装。',
+          okText: '自动安装 Node.js',
+          cancelText: '取消'
+        })
+        if (!ok) {
+          if (errEl) {
+            errEl.hidden = false
+            errEl.textContent = '已取消：需要 Node.js 22+ 才能安装执行体。可手动安装后重试，或再次点击「安装并继续」。'
+          }
+          return
+        }
+        if (status) status.textContent = '正在下载并安装 Node.js…'
+        let off = null
+        try {
+          off = window.zzwork.on('env:nodeProgress', (p) => {
+            if (p && p.message && status) status.textContent = p.message
+          })
+        } catch {}
+        let ir
+        try { ir = await envApi('installNode', { proxy: cur.proxy || '' }) }
+        catch (e) { ir = { ok: false, output: e.message || String(e) } }
+        finally { try { off && off() } catch {} }
+        if (!ir || !ir.ok) {
+          if (status) status.textContent = ''
+          if (errEl) {
+            errEl.hidden = false
+            errEl.textContent = '安装 Node.js 失败：' + String((ir && ir.output) || '未知错误').split('\n').slice(-8).join('\n')
+          }
+          return
+        }
+        if (status) status.textContent = 'Node.js 已安装，开始安装执行体…'
+      }
+    }
     for (let i = 0; i < toInstall.length; i++) {
       const id = toInstall[i]
       if (status) status.textContent = `正在安装 ${nameOf(id)}…（${i + 1}/${toInstall.length}）`
