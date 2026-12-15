@@ -1219,7 +1219,7 @@ function askTargetsLine(S, fromTaskId) {
   return out.join('\n') + (tasks.length > 40 ? `\n…（共 ${tasks.length} 个可询问任务）` : '')
 }
 
-function askGuidance(S, fromTaskId) {
+function askGuidance(S, fromTaskId, sharedTasks) {
   const line = askTargetsLine(S, fromTaskId)
   const parts = [
     '【跨任务只读询问】若所需信息不在当前上下文/任务记忆/关键信息中，你可以询问其他任务（它们各自拥有独立上下文）。',
@@ -1228,12 +1228,18 @@ function askGuidance(S, fromTaskId) {
     '系统会在对方任务的隐藏常驻会话里只读问答，并把答案补给你继续；不要编造对方的信息。'
   ]
   parts.push(line ? '可询问的任务（附简介）：\n' + line : '当前没有可询问的其他任务。')
+  const shared = (sharedTasks || []).slice(0, 20)
+  if (shared.length) {
+    parts.push('可询问的共享任务（用 shared:<id> 作为 task）：\n' + shared.map((x) =>
+      `- shared:${x.share_id}「${x.task_name}」分享人 ${x.owner_name || ''} ${x.online ? '在线' : '离线'}${x.task_available ? ' · 可用' : ' · 不可用'}`
+    ).join('\n'))
+  }
   return parts.join('\n')
 }
 
 // 用户消息中通过 @[任务名] 引用的其他任务 → 只读上下文块（附简介/关键信息名，细节可 @@ASK 询问）
 const TASK_REF_RE = /@\[([^\]\n]{1,80})\]/g
-function taskRefContext(S, fromTaskId, text, canAsk) {
+function taskRefContext(S, fromTaskId, text, canAsk, sharedTasks) {
   const names = []
   const seen = new Set()
   let m
@@ -1245,13 +1251,27 @@ function taskRefContext(S, fromTaskId, text, canAsk) {
   if (!names.length) return ''
   let tasks = []
   try { tasks = S.listTasks().filter((t) => (t.scope || 'long') !== 'board' && !notes.isNotesVaultTask(t) && t.id !== fromTaskId) } catch {}
+  const shared = Array.isArray(sharedTasks) ? sharedTasks : []
   const resolve = (q) => tasks.find((x) => x.id === q) || tasks.find((x) => String(x.name) === q)
     || tasks.find((x) => String(x.name || '').toLowerCase() === q.toLowerCase())
     || tasks.find((x) => String(x.name || '').includes(q)) || null
+  const resolveShared = (q) => shared.find((x) => x.task_name === q)
+    || shared.find((x) => String(x.task_name || '').toLowerCase() === q.toLowerCase())
+    || shared.find((x) => String(x.task_name || '').includes(q)) || null
   const lines = []
+  let hasShared = false
   for (const n of names.slice(0, 8)) {
     const t = resolve(n)
-    if (!t) { lines.push(`- 「${n}」：未找到该任务`); continue }
+    if (!t) {
+      const sh = resolveShared(n)
+      if (sh) {
+        hasShared = true
+        lines.push(`- 共享任务「${sh.task_name}」（分享人 ${sh.owner_name || '未知'}，${sh.online ? '在线' : '离线'}，${sh.task_available ? '可用' : '不可用'}）；详细内容用 @@ASK{"task":"shared:${sh.share_id}","q":"..."}@@ 询问，可能需要排队。`)
+        continue
+      }
+      lines.push(`- 「${n}」：未找到该任务`)
+      continue
+    }
     const tm = parseMeta(t.meta)
     const kinfo = Array.isArray(tm.keyinfoNames) ? tm.keyinfoNames.slice(0, 8) : []
     const b = String(t.brief || '').replace(/\s+/g, ' ').trim()
@@ -1268,7 +1288,9 @@ function taskRefContext(S, fromTaskId, text, canAsk) {
     lines.push(s)
   }
   let out = '【用户引用的其他任务（只读参考）】\n' + lines.join('\n')
-  if (canAsk) out += '\n如需这些任务中未包含的具体细节，请输出 @@ASK 协议询问对应任务，不要编造。'
+  if (canAsk) out += hasShared
+    ? '\n共享任务需要细节时用 @@ASK{"task":"shared:<id>","q":"..."}@@ 询问；可能需要排队，系统会把排队/等待状态显示在执行步骤里。'
+    : '\n如需这些任务中未包含的具体细节，请输出 @@ASK 协议询问对应任务，不要编造。'
   return out
 }
 
@@ -1404,11 +1426,43 @@ async function suggestNote({ fromTaskId, title, content, depth = 1 }) {
   return { ok: true, title, answer }
 }
 
-async function askTask({ fromTaskId, targetTaskId, targetName, question, depth = 1 }) {
+async function askTask({ fromTaskId, targetTaskId, targetName, question, depth = 1, sharedTasks, onProgress }) {
   const S = getStore()
   const from = fromTaskId ? S.getTask(fromTaskId) : null
   const fromName = from ? from.name : '其他任务'
+  let sharedList = Array.isArray(sharedTasks) ? sharedTasks : null
+  if (!sharedList) {
+    try { sharedList = await require('./shareRelay').sharedTasks() } catch { sharedList = [] }
+  }
+  const spec = String(targetName || '').trim()
+  const findShared = () => {
+    if (spec.startsWith('shared:')) {
+      const id = spec.slice(7)
+      return sharedList.find((x) => String(x.share_id) === id)
+        || { share_id: id, task_name: id, online: false, task_available: false, owner_name: '' }
+    }
+    return sharedList.find((x) => x.task_name === spec)
+      || sharedList.find((x) => String(x.task_name || '').toLowerCase() === spec.toLowerCase())
+      || sharedList.find((x) => String(x.task_name || '').includes(spec))
+      || null
+  }
+  const sharedHit = findShared()
   const target = targetTaskId ? S.getTask(targetTaskId) : resolveAskTarget(S, targetName)
+  if (!target && sharedHit) {
+    let rr = null
+    try {
+      rr = await require('./shareRelay').askShared(sharedHit.share_id, question, onProgress)
+    } catch (e) {
+      rr = { ok: false, error: (e && e.message) || String(e), code: 'share_error' }
+    }
+    return rr && rr.ok
+      ? { ok: true, task: sharedHit.task_name || spec, q: question, answer: rr.answer, shared: true }
+      : { ok: false, task: sharedHit.task_name || spec, q: question, error: (rr && rr.error) || '共享任务未返回结果', code: (rr && rr.code) || '' }
+  }
+  if (sharedHit && !target) {
+    // 理论上不会到这里；保留兜底
+    return { ok: false, unresolved: true, task: spec, q: question, error: '共享任务未找到' }
+  }
   if (!target) return { ok: false, unresolved: true, task: targetName || targetTaskId || '', q: question, error: '未找到该任务' }
   if ((target.scope || 'long') === 'board') return { ok: false, unresolved: true, task: target.name, q: question, error: '看板任务不能被询问' }
   if (notes.isNotesVaultTask(target)) return { ok: false, unresolved: true, task: target.name, q: question, error: '笔记库不能被询问' }
@@ -1629,8 +1683,12 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
       if (net) volatileParts.push('【功能网络】\n' + net + '\n（改动代码时请对齐这些功能及其数据来源/存储；如需调整功能网络，直接说明即可）')
     } catch {}
   }
-  if (canAsk) volatileParts.push(askGuidance(S, task.id))
-  const refCtx = taskRefContext(S, task.id, prompt, canAsk)
+  let sharedTasks = []
+  if (/@\[/.test(String(prompt || ''))) {
+    try { sharedTasks = await require('./shareRelay').sharedTasks() } catch { sharedTasks = [] }
+  }
+  if (canAsk) volatileParts.push(askGuidance(S, task.id, sharedTasks))
+  const refCtx = taskRefContext(S, task.id, prompt, canAsk, sharedTasks)
   if (refCtx) volatileParts.push(refCtx)
   const volatileTail = volatileParts.join('\n\n')
 
@@ -1810,9 +1868,21 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
         const cur = runs.get(runId)
         if (cur && cur.aborted) break
         const stepId = 'ask-' + round + '-' + Math.random().toString(36).slice(2, 6)
-        const stepName = '询问任务：' + (a.task || '?')
+        const sharedHit = a.task.startsWith('shared:')
+          ? sharedTasks.find((x) => 'shared:' + x.share_id === a.task)
+          : sharedTasks.find((x) => x.task_name === a.task)
+        const stepName = sharedHit ? '询问共享任务：' + (sharedHit.task_name || a.task) : '询问任务：' + (a.task || '?')
         mergeStep({ id: stepId, name: stepName, detail: a.q, status: 'running' })
-        const rr = await askTask({ fromTaskId: task.id, targetName: a.task, question: a.q, depth: depth + 1 })
+        const rr = await askTask({
+          fromTaskId: task.id, targetName: a.task, question: a.q, depth: depth + 1, sharedTasks,
+          onProgress: (p) => {
+            if (!p) return
+            let detail = a.q
+            if (p.status === 'queued') detail = `排队第 ${p.queuePosition || 0} 位，预计 ${p.estimatedWaitSeconds || 0} 秒`
+            else if (p.status === 'claimed' || p.status === 'running') detail = '分享者正在处理…'
+            mergeStep({ id: stepId, name: stepName, detail, status: 'running' })
+          }
+        })
         mergeStep({ id: stepId, name: stepName, detail: a.q, status: rr.ok === false ? 'error' : 'done' })
         // 无法解析到真实任务（含协议示例占位符）时不追加、不续轮
         if (!rr.unresolved) ans.push({ q: a.q, ok: rr.ok, answer: rr.answer, error: rr.error })

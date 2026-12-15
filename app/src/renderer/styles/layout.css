@@ -280,7 +280,7 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 
 /* @ 文件/文件夹引用选择器（逐层浏览） */
 #zzv .comp { position: relative }
-#zzv #chatMention { position: absolute; left: 14px; right: 14px; bottom: 100%; margin-bottom: 6px;
+#zzv #chatMention { position: absolute; left: 50%; right: auto; transform: translateX(-50%); width: 50%; min-width: 320px; max-width: 560px; bottom: 100%; margin-bottom: 6px;
   display: none; max-height: 280px; overflow: auto; z-index: 60;
   background: var(--card2); border: 1px solid var(--bd2); border-radius: 8px;
   box-shadow: 0 10px 30px rgba(0,0,0,.5); padding: 4px }
@@ -308,6 +308,15 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
   border: 1px solid rgba(45,212,191,.45); border-radius: 4px; padding: 1px 6px }
 /* @ 选择器根级：左「文件系统」| 右「智能体」两栏 */
 #zzv #chatMention .mcols { display: flex; align-items: stretch; gap: 4px; max-height: 268px }
+#zzv #chatMention .mtabbed { max-height: 268px }
+#zzv #chatMention .mtabrail { flex: 0 0 104px; display: flex; flex-direction: column; gap: 3px; padding: 3px 6px 3px 0; border-right: 1px solid var(--bd) }
+#zzv #chatMention .mtab { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; border: 0; background: transparent; color: var(--dim); font-size: 11px; padding: 6px 7px; border-radius: 5px; cursor: pointer; text-align: left; white-space: nowrap }
+#zzv #chatMention .mtab:hover { background: rgba(255,255,255,.06); color: var(--fg) }
+#zzv #chatMention .mtab.on { background: rgba(14,165,233,.18); color: var(--fg) }
+#zzv #chatMention .mtabrail.focus { background: rgba(255,255,255,.03); border-radius: 6px }
+#zzv #chatMention .mtabbed .mcol.focus { box-shadow: inset 2px 0 0 rgba(14,165,233,.55) }
+#zzv #chatMention .mtab .n { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums }
+#zzv #chatMention .mtabbed .mcol { max-height: 268px; padding-left: 4px }
 #zzv #chatMention .mcol { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; max-height: 268px }
 #zzv #chatMention .mcol + .mcol { border-left: 1px solid var(--bd); padding-left: 4px }
 #zzv #chatMention .mcolh { flex: 0 0 auto; display: flex; align-items: center; gap: 5px;

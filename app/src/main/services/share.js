@@ -323,4 +323,4 @@ function register(ipcMain) {
   ipcMain.handle('zz:share:fs.read', (_e, p) => remoteFsRead(p.link, p.path))
 }
 
-module.exports = { startAll, stopAll, restart, register }
+module.exports = { startAll, stopAll, restart, register, listShared, readShared }

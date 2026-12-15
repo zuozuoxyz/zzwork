@@ -21,7 +21,7 @@ let runId = null
 const finishedRunIds = new Set()
 let orchestrateActive = false
 let allowDelta = true
-let mention = { open: false, items: [], idx: 0, start: 0, end: 0, dir: '', mode: 'root', currentKey: '', truncated: false }
+let mention = { open: false, items: [], idx: 0, start: 0, end: 0, dir: '', mode: 'root', currentKey: '', truncated: false, tab: 'files', tabPinned: false, focus: 'list', candidates: { files: [], agents: [], shared: [] }, counts: { files: 0, agents: 0, shared: 0 } }
 
 // 待发送的图片附件：dataUrl 全分辨率，thumb 为 ~320px 缩略图（气泡/发送用）
 let pendingAttachments = []
@@ -1766,14 +1766,28 @@ async function updateMention() {
     mention.truncated = rest.length > MENTION_MAX
     items = [{ name: '..', path: parts.join('/'), dir: true, up: true }].concat(rest.slice(0, MENTION_MAX))
   } else {
-    // 根级：左右两栏——左「文件系统」列文件，右「智能体」列工作/代码任务
+    // 根级：左侧 Tab 切换「文件系统 / 智能体 / 共享 task」
     mode = 'root'
+    const wasOpen = mention.open
     const all = (entries || []).filter((e) => e.name.toLowerCase().includes(filter))
     mention.truncated = all.length > MENTION_MAX
-    const fileItems = all.slice(0, MENTION_MAX)
-    const taskItems = otherTaskItems(filter)
-    if (!fileItems.length && !taskItems.length) { hideMention(); return }
-    items = fileItems.concat(taskItems)
+    const candidates = {
+      files: all.slice(0, MENTION_MAX),
+      agents: otherTaskItems(filter),
+      shared: []
+    }
+    try {
+      const shared = await invoke('shareRelay', 'sharedTasks')
+      candidates.shared = sharedTaskItems(shared, filter)
+    } catch {}
+    mention.candidates = candidates
+    mention.counts = { files: all.length, agents: candidates.agents.length, shared: candidates.shared.length }
+    if (!candidates.files.length && !candidates.agents.length && !candidates.shared.length) { hideMention(); return }
+    // 每次新打开 @ 默认文件系统；之后鼠标/左右键切换，不在输入时自动跳 Tab
+    if (!wasOpen) { mention.tab = 'files'; mention.focus = 'list' }
+    const tab = mention.tab || 'files'
+    mention.tab = tab
+    items = candidates[tab] || []
   }
   const prevKey = mention.currentKey
   mention.open = true
@@ -1808,6 +1822,29 @@ function otherTaskItems(filter) {
   }))
 }
 
+// 可 @ 的共享 task（vas-api：公开 + 指定给我）
+function sharedTaskItems(list, filter) {
+  const f = String(filter || '').toLowerCase()
+  return (Array.isArray(list) ? list : [])
+    .filter((x) => !f
+      || String(x.task_name || '').toLowerCase().includes(f)
+      || String(x.brief || '').toLowerCase().includes(f)
+      || String(x.owner_name || '').toLowerCase().includes(f))
+    .slice(0, 30)
+    .map((x) => ({
+      name: x.task_name || '共享任务',
+      task: true,
+      shared: true,
+      shareId: x.share_id,
+      ownerName: x.owner_name || '',
+      online: !!x.online,
+      taskAvailable: !!x.task_available,
+      brief: x.brief || '',
+      insert: '@[' + (x.task_name || '共享任务') + ']',
+      type: 'shared'
+    }))
+}
+
 // 单行渲染：目录/文件/任务/.. 共用（i 为在 mention.items 中的下标）
 function mentionRow(e, i) {
   const on = i === mention.idx ? ' on' : ''
@@ -1815,6 +1852,13 @@ function mentionRow(e, i) {
     return `<div class="mi dir up${on}" data-act="up" data-i="${i}">
       <i data-lucide="corner-up-left" style="width:13px;height:13px;color:#dcb67a"></i>
       <span class="mn">..（上层）</span></div>`
+  }
+  if (e.shared) {
+    const st = e.online ? (e.taskAvailable ? '在线' : '不可用') : '离线'
+    return `<div class="mi task shared${on}" data-act="pick" data-i="${i}" title="${esc((e.ownerName ? '分享人：' + e.ownerName + ' · ' : '') + (e.brief || ''))}">
+      <i data-lucide="globe" style="width:13px;height:13px;color:#60a5fa"></i>
+      <span class="mn">${esc(e.name)}</span>
+      <span class="mtag" style="color:${e.online && e.taskAvailable ? '#2dd4bf' : '#8b949e'}">共享 · ${esc(st)}</span></div>`
   }
   if (e.task) {
     return `<div class="mi task${on}" data-act="pick" data-i="${i}" title="${esc(e.brief || '')}">
@@ -1839,6 +1883,10 @@ function renderMention() {
   el.style.display = 'block'
   refreshIcons()
   el.onmousedown = (ev) => {
+    // 阻止冒泡到 document：切 Tab 会重建面板，旧 target 脱离 DOM 后会被误判为点击外部
+    ev.stopPropagation()
+    const mtabEl = ev.target.closest('[data-mtab]')
+    if (mtabEl) { ev.preventDefault(); setMentionTab(mtabEl.getAttribute('data-mtab'), false); return }
     const t = ev.target.closest('[data-act]')
     if (!t) return
     ev.preventDefault()
@@ -1853,29 +1901,60 @@ function renderMention() {
   if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest' })
 }
 
-// 根级：左「文件系统」列文件/目录，右「智能体」列 work / code 任务
+// 根级：左侧 Tab 切换「文件系统 / 智能体 / 共享 task」，右侧显示当前列表
 function renderRootMention() {
-  const fileRows = []
-  const workRows = []
-  const codeRows = []
-  mention.items.forEach((e, i) => {
-    const html = mentionRow(e, i)
-    if (e.task) { (e.type === 'code' ? codeRows : workRows).push(html) }
-    else fileRows.push(html)
-  })
-  const fileCol = `<div class="mcol">
-      <div class="mcolh">${ic('folder-tree', 12)} 文件系统</div>
-      <div class="mcollist">${fileRows.length ? fileRows.join('') : '<div class="mempty">无匹配文件</div>'}${mention.truncated ? `<div class="mempty">已显示前 ${MENTION_MAX} 项，继续输入缩小范围</div>` : ''}</div>
-    </div>`
-  const taskInner = []
-  if (workRows.length) taskInner.push(`<div class="mgroup">work</div>${workRows.join('')}`)
-  if (codeRows.length) taskInner.push(`<div class="mgroup">code</div>${codeRows.join('')}`)
-  const taskCount = workRows.length + codeRows.length
-  const taskCol = `<div class="mcol">
-      <div class="mcolh">${ic('bot', 12)} 智能体<span class="mcoln" title="共 ${taskCount} 个可引用任务，可滚动查看">${taskCount}</span></div>
-      <div class="mcollist">${taskInner.length ? taskInner.join('') : '<div class="mempty">无匹配任务</div>'}</div>
-    </div>`
-  return `<div class="mcols">${fileCol}${taskCol}</div>`
+  const tab = mention.tab || 'files'
+  const counts = mention.counts || { files: 0, agents: 0, shared: 0 }
+  const tabs = [
+    { key: 'files', label: '文件系统', icon: 'folder-tree' },
+    { key: 'agents', label: '智能体', icon: 'bot' },
+    { key: 'shared', label: '共享 task', icon: 'globe' }
+  ]
+  const rail = tabs.map((t) => `<button class="mtab ${tab === t.key ? 'on' : ''}" data-mtab="${t.key}">
+      <span>${ic(t.icon, 12)} ${t.label}</span><span class="n">${counts[t.key] || 0}</span></button>`).join('')
+  let body = ''
+  if (tab === 'agents') {
+    const workRows = []
+    const codeRows = []
+    mention.items.forEach((e, i) => {
+      if (!e || !e.task || e.shared) return
+      ;(e.type === 'code' ? codeRows : workRows).push(mentionRow(e, i))
+    })
+    const groups = []
+    if (workRows.length) groups.push(`<div class="mgroup">work</div>${workRows.join('')}`)
+    if (codeRows.length) groups.push(`<div class="mgroup">code</div>${codeRows.join('')}`)
+    body = groups.length ? groups.join('') : '<div class="mempty">无匹配任务</div>'
+  } else if (tab === 'shared') {
+    body = mention.items.length
+      ? mention.items.map((e, i) => mentionRow(e, i)).join('')
+      : '<div class="mempty">暂无可用共享 task</div>'
+  } else {
+    const rows = mention.items.map((e, i) => mentionRow(e, i)).join('')
+    body = (rows || '<div class="mempty">无匹配文件</div>') +
+      (mention.truncated ? `<div class="mempty">已显示前 ${MENTION_MAX} 项，继续输入缩小范围</div>` : '')
+  }
+  return `<div class="mcols mtabbed">
+    <div class="mtabrail${mention.focus === 'tabs' ? ' focus' : ''}">${rail}</div>
+    <div class="mcol${mention.focus === 'list' ? ' focus' : ''}"><div class="mcollist">${body}</div></div>
+  </div>`
+}
+
+// 切换 @ 面板的根级 Tab
+function setMentionTab(key, keepFocus = false) {
+  if (!['files', 'agents', 'shared'].includes(key)) return
+  mention.tab = key
+  mention.tabPinned = true
+  mention.focus = keepFocus ? 'tabs' : 'list'
+  mention.items = (mention.candidates && mention.candidates[key]) || []
+  mention.idx = 0
+  mention.currentKey = ''
+  renderMention()
+}
+
+function moveMentionTab(dir) {
+  const keys = ['files', 'agents', 'shared']
+  const cur = keys.indexOf(mention.tab)
+  setMentionTab(keys[(cur + dir + keys.length) % keys.length], true)
 }
 
 // 子目录：面包屑 + 返回上级 + 文件列表（单列）
@@ -1897,6 +1976,7 @@ function renderDirMention() {
 
 function hideMention() {
   mention.open = false
+  mention.tabPinned = false
   mention.items = []
   mention.idx = 0
   mention.currentKey = ''
@@ -1967,6 +2047,11 @@ function mentionKey(e) {
   if (!mention.open) return false
   const n = Math.max(1, mention.items.length)
   if (e.key === 'Escape') { e.preventDefault(); hideMention(); return true }
+  // 焦点在左侧 Tab 栏时，上下切换 tab（必须先于列表选择处理）
+  if (mention.mode === 'root' && mention.focus === 'tabs') {
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveMentionTab(-1); return true }
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveMentionTab(1); return true }
+  }
   if (e.key === 'ArrowDown') {
     e.preventDefault(); mention.idx = (mention.idx + 1) % n; syncKey(); renderMention(); return true
   }
@@ -1976,8 +2061,34 @@ function mentionKey(e) {
   if (e.key === 'Tab' && e.shiftKey) {
     e.preventDefault(); mention.idx = (mention.idx - 1 + n) % n; syncKey(); renderMention(); return true
   }
-  if (e.key === 'ArrowRight' || e.key === 'Tab') { e.preventDefault(); chooseEntry(mention.idx); return true }
-  if (e.key === 'ArrowLeft') { e.preventDefault(); goUp(); return true }
+  if (mention.mode === 'root') {
+    // 左右在「Tab 栏」和「内容列表」之间移动焦点；上下在焦点内选择 tab 或条目
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      if (mention.focus !== 'tabs') { mention.focus = 'tabs'; renderMention() }
+      return true
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      if (mention.focus === 'tabs') {
+        mention.focus = 'list'; mention.idx = 0; mention.currentKey = ''; renderMention()
+      } else if (mention.tab === 'files') {
+        // 文件系统：右键继续打开选中的文件夹
+        const it = mention.items[mention.idx]
+        if (it && it.dir) chooseEntry(mention.idx)
+      }
+      return true
+    }
+    if (mention.focus === 'tabs') {
+      if (e.key === 'ArrowUp') { e.preventDefault(); moveMentionTab(-1); return true }
+      if (e.key === 'ArrowDown') { e.preventDefault(); moveMentionTab(1); return true }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); mention.focus = 'list'; mention.idx = 0; mention.currentKey = ''; renderMention(); return true }
+    }
+    if (e.key === 'Tab') { e.preventDefault(); chooseEntry(mention.idx); return true }
+  } else {
+    if (e.key === 'ArrowRight' || e.key === 'Tab') { e.preventDefault(); chooseEntry(mention.idx); return true }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); goUp(); return true }
+  }
   if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); confirmEntry(mention.idx); return true }
   return false
 }

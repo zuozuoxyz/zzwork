@@ -937,6 +937,16 @@ html[data-platform="darwin"] #zzv .titlebar .brand { order: 21; margin-right: 2p
 #zzv .sharerow .ftxt { flex: 1; min-width: 120px }
 #zzv .sharerow .shname { flex: 0 0 120px }
 #zzv .sharesep { height: 1px; background: var(--bd); margin: 1px 0 }
+#zzv .shareuserchips, #zzv .sharepickchosen { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 2px; min-height: 20px }
+#zzv .sharepickchosen { max-height: 68px; overflow: auto; padding: 5px 0 3px; border-bottom: 1px solid var(--bd); margin-bottom: 2px }
+#zzv .shareuchip { display: inline-flex; align-items: center; gap: 3px; max-width: 220px; padding: 2px 4px 2px 7px; border: 1px solid var(--bd); border-radius: 10px; background: rgba(255,255,255,.04); color: var(--dim); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#zzv .shareuchip .un { overflow: hidden; text-overflow: ellipsis }
+#zzv .shareuchip button { border: 0; background: transparent; color: var(--faint); cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1 }
+#zzv .shareuchip button:hover { color: #f87171 }
+#zzv .sharepickrow { display: flex; align-items: flex-start; gap: 8px; padding: 7px 6px; cursor: pointer; border-radius: 5px }
+#zzv .sharepickrow:hover { background: rgba(255,255,255,.04) }
+#zzv .zz-modal .sharepickrow input[type="checkbox"] { width: 15px; height: 15px; flex: 0 0 15px; padding: 0; margin: 2px 0 0; accent-color: var(--accent) }
+#zzv .sharepickrow > span { flex: 1; min-width: 0; text-align: left; line-height: 1.5; white-space: normal; overflow-wrap: anywhere }
 #zzv .zz-remote .rb-name { color: var(--faint); font-size: 12px; margin-left: 4px }
 #zzv .zz-remote .rb-crumb { font-size: 11px; color: var(--dim); font-family: var(--mono, monospace);
   padding: 2px 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }

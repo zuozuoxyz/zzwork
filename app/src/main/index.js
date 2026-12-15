@@ -112,6 +112,8 @@ if (!app.requestSingleInstanceLock()) {
     createWindow()
     // 内置浏览器：启动本机受控 HTTP 服务（AI 通过 MCP 工具操作可见浏览器）
     try { require('./services/browser').start() } catch (e) { console.error('[zzwork] 浏览器服务启动失败：' + e.message) }
+    // task 分享 relay：恢复已开启的分享，心跳/长轮询 vas-api
+    try { require('./services/shareRelay').start() } catch (e) { console.error('[zzwork] 分享 relay 启动失败：' + e.message) }
     // 看板中被强制退出而中断的「进行中」卡片，启动后自动续跑
     try {
       require('./services/board').resumeAll().catch((e) => console.error('[zzwork] 看板自动恢复失败：' + e.message))
@@ -131,6 +133,7 @@ if (!app.requestSingleInstanceLock()) {
     try { require('./services/share').stopAll() } catch {}
     try { require('./services/orchestrator').stop() } catch {}
     try { require('./services/browser').stop() } catch {}
+    try { require('./services/shareRelay').stop() } catch {}
   })
 
   app.on('window-all-closed', () => {

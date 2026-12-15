@@ -365,6 +365,16 @@ async function ensureFresh(id) {
   }
 }
 
+// 给其他主进程服务使用：确保 token 新鲜并返回 apiBase + access_token
+async function access(id = 'nio') {
+  const v = vendorById(id)
+  if (!v) throw new Error('未知登录厂商：' + id)
+  await ensureFresh(id)
+  const rec = readToken(id)
+  if (!rec || !rec.access_token) throw new Error('尚未登录 ' + v.name + ' 账号')
+  return { vendor: id, apiBase: apiBaseOf(id), token: rec.access_token, user: rec.user || null }
+}
+
 function logout(id) {
   if (!vendorById(id)) return Promise.reject(new Error('未知登录厂商：' + id))
   cancelPending(id)
@@ -401,4 +411,4 @@ function register(ipcMain, winGetter) {
   startAutoRefresh()
 }
 
-module.exports = { register, list, status, login, refresh, logout }
+module.exports = { register, list, status, login, refresh, logout, access }

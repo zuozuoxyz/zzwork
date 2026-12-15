@@ -1,11 +1,20 @@
 // 任务信息 pane
-import { store, fsapi, chat as chatApi, env as envApi, share as shareApi, notes as notesApi } from '../lib/api.js'
+import { store, fsapi, chat as chatApi, env as envApi, shareRelay as shareRelayApi, notes as notesApi } from '../lib/api.js'
 import { state, activeTask, taskMeta, emit, on, isNotesVault, modelsForAgent } from '../lib/state.js'
 import { $, esc, ic, refreshIcons, envLabelFromPath, joinPath, debounce, fmtTime } from '../lib/ui.js'
 import { reloadTasks } from '../lib/data.js'
 import { toast } from '../components/toast.js'
 import { openModal } from '../components/modal.js'
 import { showContextMenu } from '../components/contextMenu.js'
+
+let shareSelectedUsers = []
+let shareSelectedTaskId = ''
+let shareSelectedDirty = false
+try {
+  window.zzwork.on('share:changed', ({ taskId } = {}) => {
+    if (!taskId || taskId === state.taskId) renderInfo().catch(() => {})
+  })
+} catch {}
 
 // 大模型回合结束后自动同步的简介 / 关键信息（无需手动刷新）
 on('brief-updated', ({ taskId, brief }) => {
@@ -205,7 +214,15 @@ export async function renderInfo() {
     store('sessions.list', { taskId: task.id }).catch(() => []),
     store('groups.list').catch(() => state.groups)
   ])
-  const shareInfo = await shareApi('task.get', { taskId: task.id }).catch(() => null)
+  const shareInfo = await shareRelayApi('task.get', { taskId: task.id }).catch(() => null)
+  const savedShareUsers = ((shareInfo && shareInfo.userIds) || []).map((id, i) => ({ id, name: ((shareInfo && shareInfo.userNames) || [])[i] || id }))
+  if (shareSelectedTaskId !== task.id) {
+    shareSelectedTaskId = task.id
+    shareSelectedUsers = savedShareUsers
+    shareSelectedDirty = false
+  } else if (!shareSelectedDirty) {
+    shareSelectedUsers = savedShareUsers
+  }
   const termBatches = await loadTermBatches(task.id)
   const groupList = groups || state.groups
   const groupById = new Map((groupList || []).map((g) => [g.id, g]))
@@ -243,8 +260,7 @@ export async function renderInfo() {
   const agentMissing = !!(detectedIds && curAgent && !visibleAgents.includes(curAgent))
   if (agentMissing) visibleAgents.push(curAgent)
   const agent = curAgent || visibleAgents[0] || {}
-  const agentRow = allAgents.find((a) => a.id === agent.id) || agent
-  const shareSection = buildShareSection(shareInfo, agentRow)
+  const shareSection = buildShareSection(shareInfo)
   const allowedModels = modelsForAgent(agent.id)
   const dflt = allowedModels.find((m) => m.is_default) || allowedModels[0] || null
   const cur = task.model_id ? state.models.find((m) => m.id === task.model_id) : null
@@ -495,25 +511,72 @@ export async function renderInfo() {
   })
 
   const shareEl = (id) => document.getElementById(id)
+  const shareForm = () => ({
+    taskId: task.id,
+    visibility: (shareEl('shareVisibility') || {}).value || 'users',
+    allowFs: !!(shareEl('shareAllowFs') || {}).checked,
+    userIds: shareSelectedUsers.map((u) => u.id),
+    userNames: shareSelectedUsers.map((u) => u.name || u.id)
+  })
+  if (shareEl('shareVisibility')) shareEl('shareVisibility').addEventListener('change', () => {
+    const row = shareEl('shareUsersRow')
+    if (row) row.style.display = shareEl('shareVisibility').value === 'public' ? 'none' : ''
+  })
+  if (shareEl('sharePickUsers')) shareEl('sharePickUsers').addEventListener('click', async () => {
+    const list = await pickShareUsers(shareSelectedUsers)
+    if (!Array.isArray(list)) return
+    shareSelectedUsers = list
+    shareSelectedDirty = true
+    // 已开启分享时，点「确定」即把用户写回分享，不需要再点一次保存
+    if (shareInfo && shareInfo.enabled) {
+      try {
+        await shareRelayApi('task.update', shareForm())
+        shareSelectedDirty = false
+        toast('已更新可访问用户')
+      } catch (e) {
+        toast('保存用户失败：' + (e.message || e), 'err', 4000)
+      }
+    }
+    await renderInfo()
+  })
+  document.querySelectorAll('[data-rmu]').forEach((btn) => btn.addEventListener('click', async () => {
+    const id = btn.getAttribute('data-rmu')
+    shareSelectedUsers = shareSelectedUsers.filter((u) => u.id !== id)
+    shareSelectedDirty = true
+    if (shareInfo && shareInfo.enabled) {
+      try {
+        await shareRelayApi('task.update', shareForm())
+        shareSelectedDirty = false
+        toast('已更新可访问用户')
+      } catch (e) {
+        toast('保存用户失败：' + (e.message || e), 'err', 4000)
+      }
+    }
+    await renderInfo()
+  }))
   if (shareEl('shareEnable')) shareEl('shareEnable').addEventListener('click', async () => {
-    try { await shareApi('task.enable', { taskId: task.id }); toast('已开启分享'); await renderInfo() }
-    catch (e) { toast('开启分享失败：' + e.message, 'err') }
+    try {
+      const r = await shareRelayApi('task.enable', shareForm())
+      if (r && r.error) throw new Error(r.error)
+      shareSelectedDirty = false
+      toast('已开启分享'); await renderInfo()
+    } catch (e) { toast('开启分享失败：' + (e.message || e), 'err') }
+  })
+  if (shareEl('shareSave')) shareEl('shareSave').addEventListener('click', async () => {
+    try { await shareRelayApi('task.update', shareForm()); shareSelectedDirty = false; toast('分享设置已保存'); await renderInfo() }
+    catch (e) { toast('保存失败：' + (e.message || e), 'err') }
+  })
+  if (shareEl('sharePause')) shareEl('sharePause').addEventListener('click', async () => {
+    try {
+      const paused = (shareInfo && shareInfo.status) === 'paused'
+      await shareRelayApi('task.update', { taskId: task.id, status: paused ? 'active' : 'paused' })
+      toast(paused ? '分享已恢复' : '分享已暂停', 'info'); await renderInfo()
+    } catch (e) { toast(e.message || String(e), 'err') }
   })
   if (shareEl('shareDisable')) shareEl('shareDisable').addEventListener('click', async () => {
-    try { await shareApi('task.disable', { taskId: task.id }); toast('已关闭分享'); await renderInfo() }
+    try { await shareRelayApi('task.disable', { taskId: task.id }); shareSelectedDirty = false; toast('已关闭分享'); await renderInfo() }
     catch (e) { toast(e.message, 'err') }
   })
-  if (shareEl('shareRegen')) shareEl('shareRegen').addEventListener('click', async () => {
-    try { await shareApi('task.regenerate', { taskId: task.id }); toast('已重新生成链接，旧链接立即失效'); await renderInfo() }
-    catch (e) { toast(e.message, 'err') }
-  })
-  if (shareEl('shareCopy')) shareEl('shareCopy').addEventListener('click', async () => {
-    const v = shareEl('shareLink') && shareEl('shareLink').value
-    try { await navigator.clipboard.writeText(v || ''); toast('链接已复制') }
-    catch { toast('复制失败，请手动选择复制', 'err') }
-  })
-  if (shareEl('addRemoteBtn')) shareEl('addRemoteBtn').addEventListener('click', () => addRemoteAgent())
-  if (shareEl('browseRemoteBtn')) shareEl('browseRemoteBtn').addEventListener('click', () => browseRemote(shareEl('browseRemoteBtn').getAttribute('data-link')))
 
   updateStatus(task, envLabel)
 }
@@ -571,116 +634,155 @@ async function deleteSession(session) {
   } catch (e) { toast('删除失败：' + e.message, 'err') }
 }
 
-// 远程与分享：开启分享 / 展示链接，以及把他人链接添加为外部执行体
-function buildShareSection(info, agentRow) {
-  const running = !!(info && info.running)
-  const enabled = !!(info && info.enabled)
-  const link = (info && info.link) || ''
+// 远程与分享：vas-api 中转分享（公开/指定用户），以及把他人链接添加为外部执行体
+function buildShareSection(info) {
+  const loggedIn = !!(info && info.loggedIn)
+  const exists = !!(info && info.enabled)
+  const paused = info && info.status === 'paused'
+  const online = !!(info && info.online)
+  const available = !!(info && info.taskAvailable)
+  const visibility = (info && info.visibility) || 'users'
+  const allowFs = !info || info.allowFs !== false
+  const userNames = (info && info.userNames) || []
+  const userIds = (info && info.userIds) || []
+  const usersTxt = shareSelectedUsers.length ? `已选择 ${shareSelectedUsers.length} 位用户` : (userNames.length ? `已选择 ${userNames.length} 位用户` : (userIds.length ? `已选择 ${userIds.length} 位用户` : (exists ? '未选择用户' : '开启分享后可设置')))
   let status
-  if (running) status = '分享服务运行中 · 端口 ' + (info.port || '') + (info.publicBase ? ' · 隧道 ' + esc(info.publicBase) : '')
-  else if (info && info.error) status = '分享服务启动失败：' + esc(info.error)
-  else status = '分享服务未运行'
-  let body
-  if (enabled && link) {
-    body = `<div class="sharerow"><input class="ftxt" id="shareLink" readonly value="${esc(link)}"><button class="btn sm" id="shareCopy">复制</button></div>
-      <div class="sharerow"><button class="btn sm" id="shareRegen">重新生成链接</button><button class="btn sm" id="shareDisable">关闭分享</button></div>`
-  } else {
-    body = `<div class="sharerow"><button class="btn sm pri" id="shareEnable">生成分享链接</button>
-      <span class="sharehint">生成后用公网隧道（如 cloudflared）把本机端口暴露出去即可分享</span></div>`
-  }
-  const extBtn = agentRow && agentRow.kind === 'external' && agentRow.link
-    ? `<div class="sharerow"><button class="btn sm" id="browseRemoteBtn" data-link="${esc(agentRow.link)}">${ic('folder-search', 11)} 浏览远端文件</button>
-        <span class="sharehint">当前执行体：${esc(agentRow.name || '')}</span></div>`
-    : ''
+  if (!loggedIn) status = '请先在「账号」登录 NIO 账号，才能创建分享'
+  else if (!exists) status = '未开启分享'
+  else if (paused) status = '分享已暂停 · 其他人暂不可访问'
+  else if (!online) status = '分享已开启 · 分享者离线（zzwork 未运行或网络中断）'
+  else if (!available) status = '分享已开启 · task 暂不可用'
+  else status = '分享中 · 在线可用'
+
+  const manageRow = exists
+    ? `<div class="sharerow">
+        <button class="btn sm" id="shareSave">保存设置</button>
+        <button class="btn sm" id="sharePause">${paused ? '恢复分享' : '暂停分享'}</button>
+        <button class="btn sm" id="shareDisable">关闭分享</button>
+      </div>`
+    : `<div class="sharerow"><button class="btn sm pri" id="shareEnable" ${loggedIn ? '' : 'disabled'}>开启分享</button>
+        <span class="sharehint">参与者会在自己的 AI 会话里通过 @ 引用这个共享 task</span></div>`
+
+  const canEdit = !!exists
+  const form = loggedIn
+    ? `<div class="sharerow">
+        <select class="ftxt" id="shareVisibility" style="max-width:130px" ${canEdit ? '' : 'disabled'}>
+          <option value="users" ${visibility === 'users' ? 'selected' : ''}>指定用户</option>
+          <option value="public" ${visibility === 'public' ? 'selected' : ''}>公开</option>
+        </select>
+        <label class="sharehint" style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="shareAllowFs" ${allowFs ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许读取任务文件</label>
+      </div>
+      <div class="sharerow" id="shareUsersRow" style="${visibility === 'public' ? 'display:none' : ''}">
+        <button class="btn sm" id="sharePickUsers" ${canEdit ? '' : 'disabled'}>选择用户</button>
+        <span class="sharehint" id="shareUsersLabel">${esc(usersTxt)}</span>
+      </div>
+      ${canEdit && shareSelectedUsers.length ? `<div class="shareuserchips">${shareSelectedUsers.map((u) => `<span class="shareuchip" title="${esc(u.name || u.username || u.id)}"><span class="un">${esc(u.name || u.username || u.id)}</span><button type="button" data-rmu="${esc(u.id)}" title="移除">×</button></span>`).join('')}</div>` : ''}`
+    : '<div class="sharehint">登录后可在「账号」页刷新登录状态。</div>'
+
   return `<div class="sec">远程与分享</div>
     <div class="sharecell">
-      <div class="sharehint">${status}</div>
-      ${body}
-      <div class="sharesep"></div>
-      <div class="sharehint">把别人的分享链接添加为「外部执行体」，在本任务的执行体下拉里选择即可远程问答：</div>
-      <div class="sharerow"><input class="ftxt" id="remoteLinkInput" placeholder="粘贴分享链接（https://…/s/…）">
-        <input class="ftxt shname" id="remoteNameInput" placeholder="名称(可选)"><button class="btn sm" id="addRemoteBtn">添加</button></div>
-      ${extBtn}
+      <div class="sharehint">${esc(status)}</div>
+      ${form}
+      ${manageRow}
     </div>`
 }
 
-async function addRemoteAgent() {
-  const link = ((document.getElementById('remoteLinkInput') || {}).value || '').trim()
-  if (!link) { toast('请先粘贴分享链接', 'err'); return }
-  const customName = ((document.getElementById('remoteNameInput') || {}).value || '').trim()
-  const t = await shareApi('agent.test', { link }).catch((e) => ({ ok: false, error: e.message }))
-  if (!t || !t.ok) { toast('链接不可用：' + ((t && t.error) || '未知错误'), 'err'); return }
-  const id = 'ext-' + Math.random().toString(16).slice(2, 10)
-  const name = customName || ('远程 · ' + (t.name || '任务'))
-  const list = (state.agents || []).slice()
-  list.push({ id, name, kind: 'external', link, remoteName: t.name || '' })
-  try {
-    await store('agents.save', { list })
-    state.agents = await store('agents.list')
-    toast('已添加外部执行体「' + name + '」，可在上方执行体下拉选择')
-    await renderInfo()
-  } catch (e) { toast('添加失败：' + e.message, 'err') }
-}
+function pickShareUsers(initial) {
+  return new Promise((resolve) => {
+    const host = document.getElementById('modal-host')
+    if (!host) return resolve(null)
+    const chosen = new Map()
+    for (const u of initial || []) chosen.set(u.id, u)
+    const mask = document.createElement('div')
+    mask.className = 'zz-modal-mask'
+    mask.innerHTML = `<div class="zz-modal" style="width:540px">
+      <div class="mt">选择可访问的用户</div>
+      <div class="mn">输入用户名、姓名、邮箱或首字母实时搜索；只能选择已登录过 vas-api 的 NIO 用户。</div>
+      <div class="sharerow"><input class="ftxt" id="shareUserQ" placeholder="例如 f、feng、张三、feng@example.com" autocomplete="off"><button class="btn sm" id="shareUserSearch">搜索</button></div>
+      <div class="sharepickchosen" id="shareUserChosen"></div>
+      <div id="shareUserResults" style="max-height:220px;overflow:auto;margin-top:4px"></div>
+      <div class="mbtns"><button class="btn" data-act="cancel">取消</button><button class="btn pri" data-act="ok">确定</button></div>
+    </div>`
+    const close = (v) => {
+      document.removeEventListener('keydown', onKey, true)
+      clearTimeout(searchTimer)
+      try { mask.remove() } catch {}
+      resolve(v)
+    }
+    const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(null) } }
+    const results = () => mask.querySelector('#shareUserResults')
+    const chosenEl = () => mask.querySelector('#shareUserChosen')
+    let currentResults = []
+    let currentQuery = ''
+    let searchSeq = 0
+    let searchTimer = null
 
-// 远端文件浏览：只读，点击目录下钻、点击文件查看内容
-function browseRemote(link) {
-  if (!link) return
-  const host = document.getElementById('modal-host')
-  const mask = document.createElement('div')
-  mask.className = 'zz-modal-mask'
-  mask.innerHTML = `<div class="zz-modal zz-remote" style="width:640px;max-width:92vw">
-    <div class="mt">远端文件<span class="rb-name"></span></div>
-    <div class="rb-crumb"></div>
-    <div class="rb-list"></div>
-    <pre class="rb-content" hidden></pre>
-    <div class="mbtns"><button class="btn" data-act="close">关闭</button></div>
-  </div>`
-  host.appendChild(mask)
-  const listEl = mask.querySelector('.rb-list')
-  const crumbEl = mask.querySelector('.rb-crumb')
-  const contentEl = mask.querySelector('.rb-content')
-  const nameEl = mask.querySelector('.rb-name')
-  let curPath = ''
-  const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close() } }
-  const close = () => { document.removeEventListener('keydown', onKey, true); mask.remove() }
-  document.addEventListener('keydown', onKey, true)
-  mask.addEventListener('mousedown', (e) => { if (e.target === mask) close() })
-  mask.querySelector('[data-act="close"]').addEventListener('click', close)
+    const renderChosen = () => {
+      const el = chosenEl()
+      if (!el) return
+      const arr = [...chosen.values()]
+      el.innerHTML = arr.length
+        ? arr.map((u) => `<span class="shareuchip" title="${esc(u.name || u.username || u.id)}"><span class="un">${esc(u.name || u.username || u.id)}</span><button type="button" data-rm="${esc(u.id)}" title="移除">×</button></span>`).join('')
+        : '<span class="sharehint">尚未选择用户</span>'
+      el.querySelectorAll('[data-rm]').forEach((btn) => btn.addEventListener('click', () => {
+        chosen.delete(btn.getAttribute('data-rm'))
+        renderChosen()
+        renderResults(currentResults, currentQuery)
+      }))
+    }
 
-  const load = async (path) => {
-    curPath = path || ''
-    crumbEl.textContent = '/ ' + curPath
-    contentEl.hidden = true
-    contentEl.textContent = ''
-    listEl.innerHTML = '<div class="rb-empty">加载中…</div>'
-    let r
-    try { r = await shareApi('fs.list', { link, path: curPath }) } catch (e) { listEl.innerHTML = '<div class="rb-empty">读取失败：' + esc(e.message) + '</div>'; return }
-    if (!r || !r.ok) { listEl.innerHTML = '<div class="rb-empty">' + esc((r && r.error) || '读取失败') + '</div>'; return }
-    const items = r.list || []
-    const rows = []
-    if (curPath) rows.push('<div class="rb-row dir" data-up="1">⬆ 返回上级</div>')
-    items.forEach((it, i) => rows.push(`<div class="rb-row ${it.dir ? 'dir' : 'file'}" data-i="${i}">${it.dir ? '📁' : '📄'} ${esc(it.name)}</div>`))
-    if (!items.length) rows.push('<div class="rb-empty">（空目录）</div>')
-    listEl.innerHTML = rows.join('')
-    listEl.querySelectorAll('.rb-row').forEach((row) => {
-      row.addEventListener('click', () => {
-        if (row.getAttribute('data-up')) { load(curPath.split('/').slice(0, -1).join('/')); return }
-        const it = items[Number(row.getAttribute('data-i'))]
-        if (!it) return
-        if (it.dir) load(it.path)
-        else showFile(it.path)
-      })
+    const renderResults = (list, q) => {
+      currentResults = Array.isArray(list) ? list : []
+      currentQuery = q || ''
+      const el = results()
+      if (!el) return
+      if (!q) { el.innerHTML = '<div class="sharehint">输入关键词开始搜索</div>'; return }
+      if (!currentResults.length) { el.innerHTML = '<div class="sharehint">没有匹配用户</div>'; return }
+      el.innerHTML = currentResults.map((u) => {
+        const label = [u.full_name, u.username, u.email].filter(Boolean).join(' · ')
+        return `<label class="sharehint sharepickrow">
+          <input type="checkbox" data-uid="${esc(u.id)}" ${chosen.has(u.id) ? 'checked' : ''}>
+          <span>${esc(label || u.id)}</span></label>`
+      }).join('')
+      el.querySelectorAll('input[data-uid]').forEach((cb) => cb.addEventListener('change', () => {
+        const uid = cb.getAttribute('data-uid')
+        const u = currentResults.find((x) => x.id === uid)
+        if (cb.checked && u) chosen.set(uid, { id: u.id, name: u.full_name || u.username || u.email || u.id })
+        else chosen.delete(uid)
+        renderChosen()
+      }))
+    }
+
+    const search = async () => {
+      const q = String((mask.querySelector('#shareUserQ') || {}).value || '').trim()
+      if (!q) { renderResults([], ''); return }
+      const seq = ++searchSeq
+      try {
+        const list = await shareRelayApi('users.search', { q })
+        if (seq !== searchSeq) return
+        renderResults(Array.isArray(list) ? list : [], q)
+      } catch (e) {
+        if (seq !== searchSeq) return
+        const el = results(); if (el) el.innerHTML = '<div class="sharehint">搜索失败：' + esc(e.message || e) + '</div>'
+      }
+    }
+
+    const qEl = mask.querySelector('#shareUserQ')
+    qEl.addEventListener('input', () => {
+      clearTimeout(searchTimer)
+      searchTimer = setTimeout(search, 250)
     })
-  }
-  const showFile = async (path) => {
-    contentEl.hidden = false
-    contentEl.textContent = '加载中…'
-    let r
-    try { r = await shareApi('fs.read', { link, path }) } catch (e) { contentEl.textContent = '读取失败：' + e.message; return }
-    if (!r || !r.ok) { contentEl.textContent = (r && r.error) || '读取失败'; return }
-    contentEl.textContent = r.content || '（空文件）'
-  }
-
-  shareApi('agent.test', { link }).then((t) => { if (t && t.ok) nameEl.textContent = ' · ' + (t.name || '') }).catch(() => {})
-  load('')
+    mask.querySelector('#shareUserSearch').addEventListener('click', search)
+    qEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); clearTimeout(searchTimer); search() }
+    })
+    mask.querySelector('[data-act=cancel]').addEventListener('click', () => close(null))
+    mask.querySelector('[data-act=ok]').addEventListener('click', () => close([...chosen.values()]))
+    mask.addEventListener('mousedown', (e) => { if (e.target === mask) close(null) })
+    document.addEventListener('keydown', onKey, true)
+    host.appendChild(mask)
+    renderChosen()
+    renderResults([], '')
+    setTimeout(() => { const q = mask.querySelector('#shareUserQ'); if (q) q.focus() }, 20)
+  })
 }

@@ -19,6 +19,7 @@ const auth = require('../services/auth')
 const onboard = require('../services/onboard')
 const orchestrator = require('../services/orchestrator')
 const browser = require('../services/browser')
+const shareRelay = require('../services/shareRelay')
 const backup = require('../services/backup')
 const { clipboard, nativeImage, protocol } = require('electron')
 
@@ -44,6 +45,7 @@ function registerAll(ipcMain, getWin) {
   onboard.register(ipcMain)
   orchestrator.register(ipcMain)
   browser.register(ipcMain, getWin)
+  shareRelay.register(ipcMain)
   backup.register(ipcMain, getWin)
   // 复制聊天里的图片到系统剪贴板
   ipcMain.handle('zz:app:copyImage', (_e, p) => {
