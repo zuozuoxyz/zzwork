@@ -552,7 +552,17 @@ async function gitTurnDiffContent(task, env, start) {
   const statusNow = parseGitStatus(await git(['status', '--porcelain=v1']) || '')
   const headNow = (await git(['rev-parse', 'HEAD']) || '').trim()
   const startFiles = start.files
-  const cand = new Set([...startFiles.keys(), ...statusNow.keys()])
+  // AI 可能在本轮里 git add/commit：提交后工作区是干净的，必须把 start.head..HEAD 的提交差异也纳入
+  const committed = new Set()
+  if (start.head && headNow && start.head !== headNow) {
+    const raw = await git(['diff', '--name-status', '--find-renames', `${start.head}..${headNow}`]) || ''
+    for (const line of String(raw).split(/\r?\n/)) {
+      const parts = line.split('\t')
+      if (parts.length >= 2) committed.add(parts[1])
+      if (parts.length >= 3) committed.add(parts[2])
+    }
+  }
+  const cand = new Set([...startFiles.keys(), ...statusNow.keys(), ...committed])
   const paths = [...cand].sort()
   const files = []
   let budget = STORE_PATCH_BUDGET
@@ -564,16 +574,14 @@ async function gitTurnDiffContent(task, env, start) {
     if (startFiles.has(p)) {
       const s = startFiles.get(p)
       a = (s && s.missing) ? null : s
+    } else if (start.head) {
+      // 开始时文件是干净的：基线必须是「本轮开始时的 HEAD」，不能用当前 HEAD（可能已被 AI 提交覆盖）
+      const blob = await git(['show', `${start.head}:${p}`])
+      if (blob == null) a = null
+      else if (blob.length > TURN_TEXT_LIMIT || blob.includes('\u0000')) a = { bin: true, text: '' }
+      else a = { text: blob }
     } else {
-      // 开始时不在脏列表：要么干净（内容=HEAD），要么不存在（本题新增未跟踪）
-      const code = statusNow.get(p) || ''
-      if (code.includes('?') || code.startsWith('A') || code[1] === 'A') a = null
-      else {
-        const blob = await git(['show', 'HEAD:' + p])
-        if (blob == null) a = null
-        else if (blob.length > TURN_TEXT_LIMIT || blob.includes('\u0000')) a = { bin: true, text: '' }
-        else a = { text: blob }
-      }
+      a = null
     }
     const b = await readFileSnapshot(path.join(task.path, p))
     if (!a && !b) continue
@@ -604,7 +612,7 @@ async function gitTurnDiffContent(task, env, start) {
     if (file.patch) budget -= file.patch.length
     files.push(file)
   }
-  const note = headNow && start.head && headNow !== start.head ? '存在新提交，仅列出工作区差异' : ''
+  const note = headNow && start.head && headNow !== start.head ? '存在新提交，已包含提交差异' : ''
   return { files, note }
 }
 
@@ -613,7 +621,10 @@ async function gitTurnDiff(task, env, start) {
   const git = gitFor(env, task.path)
   const statusNow = await git(['status', '--porcelain=v1']) || ''
   const headNow = (await git(['rev-parse', 'HEAD']) || '').trim()
-  const patchNow0 = (await git(['diff', '--no-color', '-U3']) || '') + (await git(['diff', '--cached', '--no-color', '-U3']) || '')
+  // 有 start.head 时直接和「本轮开始时的提交」比，AI 中途 commit 的差异也会包含进来
+  const patchNow0 = start.head
+    ? (await git(['diff', '--no-color', '-U3', start.head]) || '')
+    : ((await git(['diff', '--no-color', '-U3']) || '') + (await git(['diff', '--cached', '--no-color', '-U3']) || ''))
   const patchNow = patchNow0.length > MAX_PATCH_PARSE ? patchNow0.slice(0, MAX_PATCH_PARSE) : patchNow0
   const prev = parseGitStatus(start.status)
   const now = parseGitStatus(statusNow)
@@ -621,11 +632,13 @@ async function gitTurnDiff(task, env, start) {
   const blocks = splitPatchBlocks(patchNow)
   const files = []
   let budget = STORE_PATCH_BUDGET
-  for (const [p, code] of [...now.entries()].sort((x, y) => x[0].localeCompare(y[0]))) {
+  const paths = [...new Set([...now.keys(), ...blocks.keys()])].sort((x, y) => x.localeCompare(y))
+  for (const p of paths) {
+    const code = now.get(p) || ''
     if (prev.get(p) === code && !blocks.has(p)) continue
     const block = blocks.get(p) || ''
     const counts = addDelOf(block)
-    const file = { path: p, status: statusOf(code), adds: counts.adds, dels: counts.dels, patch: '' }
+    const file = { path: p, status: statusOf(code || 'M'), adds: counts.adds, dels: counts.dels, patch: '' }
     if (block && budget > 0) {
       const text = capStoredPatch(block)
       file.patch = text
@@ -633,7 +646,7 @@ async function gitTurnDiff(task, env, start) {
     }
     files.push(file)
   }
-  const note = headNow && start.head && headNow !== start.head ? '存在新提交，仅列出工作区差异' : ''
+  const note = headNow && start.head && headNow !== start.head ? '存在新提交，已包含提交差异' : ''
   return { files, note }
 }
 

@@ -814,7 +814,7 @@ html[data-platform="darwin"] #zzv .titlebar .brand { order: 21; margin-right: 2p
 
 /* modal & context menu */
 #zzv .zz-modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex;
-  align-items: flex-start; justify-content: center; padding-top: 14vh; z-index: 100 }
+  align-items: flex-start; justify-content: center; padding-top: 14vh; z-index: 3500 }
 #zzv .zz-modal { width: 420px; max-width: 92vw; background: var(--card2); border: 1px solid var(--bd2);
   border-radius: 8px; box-shadow: 0 16px 40px rgba(0,0,0,.5); padding: 14px 16px }
 #zzv .zz-modal .mt { font-size: 13px; margin-bottom: 9px }
