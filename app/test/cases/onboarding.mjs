@@ -208,6 +208,12 @@ export default [
       assert.ok(fs.readFileSync(sb.installLog, 'utf8').includes('install -g opencode-ai'), '应安装 opencode-ai')
 
       const local = (await app.store('envs.list')).find((e) => e.kind === 'local')
+      // 安装后必须立刻刷新执行体探测缓存：否则下一步 Skills 仍按安装前的列表判断，
+      // 会把刚装好的执行体当成未安装（用户需重启应用才能继续）。
+      const detRaw = await app.store('settings.get', { key: 'zz:detect:' + local.id, dflt: '' })
+      const det = JSON.parse(detRaw || '{}')
+      assert.equal((det.list || []).find((a) => a.id === 'claude-code').ok, true, '安装后应刷新执行体缓存')
+      assert.equal((det.list || []).find((a) => a.id === 'opencode').ok, true, '新安装的 opencode 应立即被探测到')
       const cfg = typeof local.config === 'string' ? JSON.parse(local.config) : (local.config || {})
       assert.equal(cfg.defaultAgent, 'claude-code', '应把 claude-code 设为默认执行体')
     }

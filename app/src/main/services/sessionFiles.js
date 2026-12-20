@@ -284,8 +284,15 @@ async function mergeSession(task, S, session) {
   }
 }
 
-async function reconcileTask(task, S) {
-  if (!task || !task.path) return
+// 打开任务时做的文件 ↔ DB 收敛本身是远端 SFTP 的重活（要读整个 transcript）。
+// 来回切任务时没必要每次重做：按任务节流，远端 10 分钟、本地 2 分钟；
+// 本地/远端会话的实时更新本来就直接写 DB + 文件，这里只兜底外部改动。
+const reconciledAt = new Map()
+const reconciling = new Map()
+const RECONCILE_TTL_REMOTE = 10 * 60 * 1000
+const RECONCILE_TTL_LOCAL = 2 * 60 * 1000
+
+async function doReconcile(task, S) {
   const disk = new Set(await listSessionIds(task))
   const dbIds = new Set(S.listSessions(task.id).map((s) => s.id))
   // 文件有、DB 无 → 导入
@@ -300,6 +307,48 @@ async function reconcileTask(task, S) {
       else await mergeSession(task, S, s)
     } catch (e) { try { console.error('[sessionFiles] sync ' + e.message) } catch {} }
   }
+}
+
+function reconcileTask(task, S, opts) {
+  if (!task || !task.path) return Promise.resolve()
+  const ttl = opts && opts.force
+    ? 0
+    : (/^ssh:\/\//i.test(String(task.path)) ? RECONCILE_TTL_REMOTE : RECONCILE_TTL_LOCAL)
+  const last = reconciledAt.get(task.id) || 0
+  if (ttl && Date.now() - last < ttl) return Promise.resolve()
+  const running = reconciling.get(task.id)
+  if (running) return running
+  // 单次收敛限时 30 秒：远端连接半断时不要让 in-flight 记录永久卡住；
+  // 超时不记「已收敛」，下次打开会重试。
+  const p = new Promise((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { console.error('[sessionFiles] reconcile 超时: ' + task.id) } catch {}
+      resolve(false)
+    }, 30000)
+    doReconcile(task, S)
+      .then(() => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(true)
+      })
+      .catch((e) => {
+        try { console.error('[sessionFiles] reconcile ' + ((e && e.message) || e)) } catch {}
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(false)
+      })
+  }).then((ok) => {
+    if (ok) reconciledAt.set(task.id, Date.now())
+  }).finally(() => {
+    reconciling.delete(task.id)
+  })
+  reconciling.set(task.id, p)
+  return p
 }
 
 module.exports = {

@@ -141,6 +141,26 @@ function ensureOrchestratorTask() {
   return orchestratorTasks()[0] || createOrchestratorTask()
 }
 
+// 新建对话：如果最新的对话还没有任何用户消息，直接复用它，避免连点“新建”
+// 产生一堆空会话。
+function orchestratorHasUserMessage(S, taskId) {
+  try {
+    for (const s of S.listSessions(taskId) || []) {
+      const msgs = S.listMessages(taskId, s.id) || []
+      if (msgs.some((m) => m.role === 'user' && String(m.content || '').trim())) return true
+    }
+  } catch {}
+  return false
+}
+
+function newOrReuseOrchestratorTask() {
+  const S = getStore()
+  const list = orchestratorTasks()
+  const empty = list.find((t) => !orchestratorHasUserMessage(S, t.id))
+  if (empty) return empty
+  return createOrchestratorTask()
+}
+
 function uniqueTaskPath(name) {
   const S = getStore()
   const used = new Set(S.listTasks().map((t) => path.resolve(t.path || '').toLowerCase()))
@@ -248,6 +268,57 @@ function taskMessages(task, limit) {
     })
 }
 
+// 子任务产出的图片（任务目录顶层）：返回绝对路径，供总管在回复里用 Markdown 直接展示。
+const IMG_FILE_RE = /\.(png|jpe?g|webp|gif|svg)$/i
+function taskImages(task) {
+  if (!task || !task.path || /^(ssh:|\\\\wsl)/i.test(task.path)) return []
+  try {
+    return fs.readdirSync(task.path, { withFileTypes: true })
+      .filter((d) => d.isFile() && IMG_FILE_RE.test(d.name))
+      .map((d) => {
+        const p = path.join(task.path, d.name)
+        let mtime = 0
+        try { mtime = fs.statSync(p).mtimeMs } catch {}
+        return { path: p, name: d.name, mtime }
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, 8)
+      .map(({ path: p, name }) => ({ path: p, name }))
+  } catch { return [] }
+}
+
+function runReply(task, runId) {
+  const S = getStore()
+  let msgs = []
+  try { msgs = S.listMessages(task.id) || [] } catch {}
+  const text = msgs.filter((m) => m.role === 'assistant' && String(m.content || '').trim() && (m.kind || 'text') === 'text')
+  // 同一次运行可能被运行中插入拆成多段，优先取该 run 的最后一段
+  const own = [...text].reverse().find((m) => m.run_id === runId)
+  const last = own || [...text].reverse()[0]
+  return last ? String(last.content).slice(0, 20000) : ''
+}
+
+// 单次运行结果：/send wait:false + 轮询用。finished 后附带图片，便于总管直接贴图。
+function runOutcome(task, runId) {
+  const S = getStore()
+  let run = null
+  try { run = S.getRun(runId) } catch {}
+  if (!run || run.task_id !== task.id) return null
+  const finished = !!run.status && run.status !== 'running'
+  return {
+    ok: run.status === 'done',
+    status: run.status,
+    task: publicTask(task),
+    sessionId: run.session_id || '',
+    runId,
+    reply: finished ? runReply(task, runId) : '',
+    error: run.error || '',
+    images: finished ? taskImages(task) : []
+  }
+}
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)) }
+
 function sendToTask(task, text, opts, orch) {
   const chat = require('./chat')
   const S = getStore()
@@ -256,8 +327,9 @@ function sendToTask(task, text, opts, orch) {
   if ((task.scope || 'long') !== 'board' && task.status === 'done') {
     return Promise.resolve({ ok: false, status: 'error', task: publicTask(task), sessionId: session.id, runId: '', reply: '', error: '任务已完成并归档，不能继续对话' })
   }
-  // 总管必须等子任务真正结束再汇总；不接受 wait:false，避免会话先结束、子任务还在后台跑
-  const wait = true
+  // wait:false 立即返回 runId，总管随后用 /tasks/<id>/runs/<runId> 轮询（见 prompt）。
+  // 默认仍前台等待，兼容不带 wait 的调用。
+  const wait = !(opts && opts.wait === false)
   const timeoutMs = Math.max(60000, Math.min(4 * 60 * 60 * 1000, Number(opts && opts.timeoutMs) || 2 * 60 * 60 * 1000))
   if (!wait) {
     let rid = ''
@@ -272,6 +344,10 @@ function sendToTask(task, text, opts, orch) {
       taskId: task.id, sessionId: session.id, text,
       onFinish: ({ status }) => {
         try { offAsk() } catch {}
+        if (rid && orch) {
+          const set = activeChildren.get(orch)
+          if (set) { set.delete(rid); if (!set.size) activeChildren.delete(orch) }
+        }
         let reply = ''
         try {
           const msgs = S.listMessages(task.id, session.id) || []
@@ -285,7 +361,14 @@ function sendToTask(task, text, opts, orch) {
       }
     })
     if (p && typeof p.then === 'function') {
-      p.then((r) => { rid = r && r.runId }).catch(() => { try { offAsk() } catch {} })
+      p.then((r) => {
+        rid = (r && r.runId) || ''
+        if (rid && orch) {
+          let set = activeChildren.get(orch)
+          if (!set) { set = new Set(); activeChildren.set(orch, set) }
+          set.add(rid)
+        }
+      }).catch(() => { try { offAsk() } catch {} })
     }
     return p.then((r) => ({
       ok: true, waiting: false, task: publicTask(task), sessionId: session.id, runId: r && r.runId
@@ -398,15 +481,17 @@ function prompt() {
     '- 例外：浏览器是最后手段——优先用 API/Skill/WebFetch；只有确实需要登录、点击、填表或编辑网页且其它方式不可行时才用 zzwork-browser，系统会弹窗询问用户是否允许。涉及本地文件修改、代码改动、长期推进的工作仍分发给对应任务。',
     '- 你只通过本机编排 API 操作；环境变量已注入：$ZZWORK_ORCH_URL、$ZZWORK_ORCH_TOKEN、$ZZWORK_ORCH_TASK_ID。',
     '- 每次请求带 Authorization: Bearer $ZZWORK_ORCH_TOKEN 和 X-Zzwork-Orch: $ZZWORK_ORCH_TASK_ID（用于把执行流画到当前对话会话）；不要把 token 写进回复、文件或任务指令。',
-    '- 调用子任务必须前台等待（wait:true），禁止用 run_in_background 或把 curl 丢到后台；本轮结束前必须等所有已下发的任务都返回，再给最终总结。',
+    '- 子任务耗时可能超过 2 分钟：/send 一律带 wait:false 立即拿 runId，再用 /tasks/<id>/runs/<runId>?wait=90 长轮询到结束；禁止把 curl 丢到后台（后台任务不会把结果带回本轮），也禁止在任务仍 running 时结束回合或给最终总结。',
     '- 给子任务的消息要以用户视角提需求，像用户本人在说“我需要/请帮我…”：只写目标、必要的事实背景、交付物/验收标准；禁止写“要做的事/步骤/先…再…/修改某个文件/执行某条命令/具体实现方案”。',
     '',
     '可用接口（Bash + curl）：',
     '  GET  $ZZWORK_ORCH_URL/tasks?q=关键词                 列出用户任务（含看板）',
     '  GET  $ZZWORK_ORCH_URL/groups                          列出任务组（建议新任务归属时使用）',
     '  GET  $ZZWORK_ORCH_URL/tasks/<id>/messages?limit=20   查看任务最近对话',
-    '  POST $ZZWORK_ORCH_URL/tasks/<id>/send                在任务会话里执行并等待结果',
-    '       body: {"text":"需求 + 必要背景 + 交付/验收标准（不要写具体实现步骤）","wait":true,"timeoutMs":600000}',
+    '  POST $ZZWORK_ORCH_URL/tasks/<id>/send                在任务会话里开始执行，拿到 runId',
+    '       body: {"text":"需求 + 必要背景 + 交付/验收标准（不要写具体实现步骤）","wait":false}',
+    '  GET  $ZZWORK_ORCH_URL/tasks/<id>/runs/<runId>?wait=90 轮询运行状态；status=running 时继续轮询，',
+    '       结束后返回 status/reply 和 images（子任务目录里的图片绝对路径）',
     '  POST $ZZWORK_ORCH_URL/tasks                          新建中长期任务 body: {"name":"...","category":"long","type":"work|code","groupId":"...","confirm":true}',
     '  POST $ZZWORK_ORCH_URL/tasks                          新建看板任务 body: {"name":"...","category":"board","content":"..."}（短期/看板任务）',
     '  POST $ZZWORK_ORCH_URL/board                          新建看板任务 body: {"title":"...","content":"..."}（等价 category=board）',
@@ -415,18 +500,20 @@ function prompt() {
     '示例：',
     '  curl -sS -H "Authorization: Bearer $ZZWORK_ORCH_TOKEN" -H "X-Zzwork-Orch: $ZZWORK_ORCH_TASK_ID" "$ZZWORK_ORCH_URL/tasks?q=报表"',
     '  curl -sS -X POST -H "Authorization: Bearer $ZZWORK_ORCH_TOKEN" -H "X-Zzwork-Orch: $ZZWORK_ORCH_TASK_ID" -H "Content-Type: application/json" \\',
-    '    --data \'{"text":"需求：...\\n背景：...\\n交付/验收：...","wait":true}\' \\',
+    '    --data \'{"text":"需求：...\\n背景：...\\n交付/验收：...","wait":false}\' \\',
     '    "$ZZWORK_ORCH_URL/tasks/<id>/send"',
+    '  curl -sS -H "Authorization: Bearer $ZZWORK_ORCH_TOKEN" -H "X-Zzwork-Orch: $ZZWORK_ORCH_TASK_ID" \\',
+    '    "$ZZWORK_ORCH_URL/tasks/<id>/runs/<runId>?wait=90"',
     '',
     '工作方式：',
     '1. 先 /tasks 查是否已有相关任务，可能命中多个；不要急着新建。任务分两类：短期、一次性、需要看板流转的用 category=board（可直接创建）；持续维护、项目型、中长期推进的用 category=long。',
-    '1.0 所有子任务都必须真正结束并拿到结果，当前会话才能结束；中间不要提前给半成品总结，也不要留下后台 shell/后台 curl。',
+    '1.0 分发后在当前回合内持续轮询：每个 run 反复调用 /runs/<runId>?wait=90（最多 40 次），直到 status 不是 running；所有已下发的 run 都结束后再写最终总结。不要提前结束回合，也不要把 curl 放后台；40 次后仍未结束就如实告诉用户任务仍在执行。',
     '1.1 中长期任务是用户需要跨较长时间完成的任务。创建前必须先向用户确认：先用 /groups 查任务组并给出最匹配的建议（任务名、类型、建议组、理由），问用户是否确认以及是否需要换组/不分组；用户明确确认后，才用 confirm:true 和对应 groupId 创建。未确认前不要创建中长期任务。看板任务不用确认，可直接建。',
     '2. 调用其他 task 时只转需求，不教怎么做：以用户自己的口吻发给任务，内容只包含需求/目标、必要的业务背景（事实）、交付物/验收标准、优先级或时间要求。不要指定文件、步骤、命令、代码、实现方案或工具选择；不要出现“要做的事”“第一步/第二步”“先查 X 再改 Y”这类实现指令。由对应任务自己的执行体判断怎么做。',
     '2.1 背景信息要足够对方独立判断，但不要替它做技术选型；如果缺少业务决策，先用 AskUserQuestion 问用户，不要把问题包装成实现步骤。',
-    '3. 多个任务可并行：用 shell 里的 `&` 启动后**必须 `wait` 等它们全部返回**，或逐个前台 send；不要用 run_in_background，也不要不等结果就继续。',
+    '3. 多个任务可并行：逐个 /send wait:false 拿到 runId，再轮流轮询每个 run；不要用 run_in_background，也不要不等结果就继续。',
     '4. 只有确认没有相关任务时，才新建 task / board；需要沉淀知识时新建 note。',
-    '5. 向用户展示执行数据流：分发了哪些任务、每个任务返回什么、最终整合结论。',
+    '5. 向用户展示执行数据流：分发了哪些任务、每个任务返回什么、最终整合结论。结果里的 images 是子任务生成的图片绝对路径，必须在最终回复里用 Markdown 直接贴出来，例如 ![图表](</绝对路径/图.png>)；不要只说“文件在目录里”。',
     '6. 复杂目标先给用户一句执行计划，再开始调用；不要自己解决具体业务问题。'
   ].join('\n')
 }
@@ -496,6 +583,20 @@ async function handle(req, res) {
       if (method === 'GET' && parts.length === 3 && parts[2] === 'messages') {
         return sendJson(res, 200, { task: publicTask(task), messages: taskMessages(task, u.searchParams.get('limit')) })
       }
+      if (method === 'GET' && parts.length === 4 && parts[2] === 'runs') {
+        const runId = decodeURIComponent(parts[3])
+        let out = runOutcome(task, runId)
+        if (!out) return sendJson(res, 404, { error: '运行记录不存在' })
+        // 长轮询：最多等 90 秒，单次 HTTP 调用始终短于 Bash 的 120 秒默认超时，
+        // 总管可以安全地反复调用，直到 status 不再是 running。
+        const waitSec = Math.max(0, Math.min(90, Number(u.searchParams.get('wait')) || 0))
+        const deadline = Date.now() + waitSec * 1000
+        while (out.status === 'running' && Date.now() < deadline) {
+          await sleep(500)
+          out = runOutcome(task, runId) || out
+        }
+        return sendJson(res, 200, out)
+      }
       if (method === 'POST' && parts.length === 3 && parts[2] === 'send') {
         const body = await readBody(req)
         const text = String((body && body.text) || '').trim()
@@ -510,12 +611,21 @@ async function handle(req, res) {
         }
         flowEvent(orch, { type: 'run-start', kind, taskId: task.id, name: task.name, prompt: text.slice(0, 300) })
         const out = await sendToTask(task, text, body, orch)
-        flowEvent(orch, {
-          type: 'run-done', kind, taskId: task.id, name: task.name, runId: out.runId,
-          status: out.status, ok: out.ok,
-          reply: String(out.reply || '').slice(0, 600),
-          error: out.error || ''
-        })
+        // wait:false 时 out 只是“已开始”，status 还是空的；真正的 run-done 由
+        // sendToTask 里的 onFinish 在本轮结束时发。这里如果照常发一条，会把
+        // 正在执行的节点立刻标成失败（status=undefined → error）。
+        if (!out || out.waiting !== false) {
+          flowEvent(orch, {
+            type: 'run-done', kind, taskId: task.id, name: task.name, runId: out && out.runId,
+            status: out && out.status, ok: out && out.ok,
+            reply: String((out && out.reply) || '').slice(0, 600),
+            error: (out && out.error) || ''
+          })
+        } else if (out.runId) {
+          // wait:false 只拿到了 runId：把它补回流程图节点，后续 reconcile 才能
+          // 认出这个节点的运行记录，而不是拿该任务上一条已完成的旧 run 来覆盖状态。
+          flowEvent(orch, { type: 'run-linked', kind, taskId: task.id, name: task.name, runId: out.runId })
+        }
         return sendJson(res, 200, out)
       }
     }
@@ -575,7 +685,7 @@ function register(ipcMain) {
   })
   ipcMain.handle('zz:orchestrator:new', async () => {
     await start()
-    const t = createOrchestratorTask()
+    const t = newOrReuseOrchestratorTask()
     return { taskId: t.id, name: t.name }
   })
   ipcMain.handle('zz:orchestrator:info', () => ({ taskId: ensureOrchestratorTask().id, url: baseUrl, ready: !!baseUrl }))

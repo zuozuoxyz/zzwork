@@ -130,8 +130,19 @@ function testConnection(env) {
 
 const INSTALL_PKGS = Object.fromEntries(KNOWN_AGENTS.filter((a) => a.pkg).map((a) => [a.id, a.pkg]))
 
+// 新手指引在「本机」下探测/安装时不带环境 id；补上实际的本机环境 id，
+// 这样 force 探测结果能写进 chat 共用的 zz:detect 缓存，安装完执行体后立即可用。
+function withLocalEnvId(env) {
+  if (!env || env.id || env.kind !== 'local') return env
+  try {
+    const local = (getStore().listEnvironments() || []).find((e) => e.kind === 'local')
+    if (local && local.id) env.id = local.id
+  } catch {}
+  return env
+}
+
 async function detect(envDesc) {
-  const env = buildEnv(envDesc)
+  const env = withLocalEnvId(buildEnv(envDesc))
   const persist = (list) => {
     if (!env.id) return
     try { getStore().setSetting('zz:detect:' + env.id, JSON.stringify({ list, at: Date.now() })) } catch {}
@@ -174,6 +185,46 @@ async function detect(envDesc) {
 // 直接 exec('npm ...') 会报 /bin/sh: npm: command not found。这里主动找一遍常见安装位置，
 // 再退回登录 shell 的 command -v npm。
 let npmCache = { at: 0, path: '' }
+// npm 全局 bin（执行体安装目标）在 GUI 启动的应用里不一定在 PATH 中：
+// 安装成功后记住该目录并加入当前进程 PATH，同时持久化供下次启动补入。
+const AGENT_BIN_KEY = 'env:agentBin'
+function savedAgentBins() {
+  try {
+    const list = JSON.parse(getStore().getSetting(AGENT_BIN_KEY, '[]'))
+    return Array.isArray(list) ? list.filter((p) => typeof p === 'string' && p) : []
+  } catch { return [] }
+}
+function applyAgentBin(dir) {
+  if (!dir) return
+  const cur = String(process.env.PATH || '')
+  if (!cur.split(path.delimiter).includes(dir)) process.env.PATH = dir + path.delimiter + cur
+}
+function rememberAgentBin(dir) {
+  if (!dir) return
+  applyAgentBin(dir)
+  try {
+    const list = savedAgentBins()
+    if (!list.includes(dir)) {
+      list.unshift(dir)
+      getStore().setSetting(AGENT_BIN_KEY, JSON.stringify(list.slice(0, 8)))
+    }
+  } catch {}
+}
+function applySavedAgentBins() {
+  for (const dir of savedAgentBins().reverse()) {
+    try { if (fs.existsSync(dir)) applyAgentBin(dir) } catch {}
+  }
+}
+// 安装/更新成功后丢弃「可用执行体」缓存（内存 + 持久化）：否则接下来一轮对话
+// 仍按安装前的列表判断，Claude Code 会被当成不可用，直到重启或缓存过期。
+function clearDetectSettings() {
+  try {
+    const S = getStore()
+    const ids = new Set(['local'])
+    for (const e of S.listEnvironments() || []) if (e && e.id) ids.add(e.id)
+    for (const id of ids) S.setSetting('zz:detect:' + id, '')
+  } catch {}
+}
 function npmCandidatePaths() {
   const home = os.homedir()
   const out = []
@@ -301,7 +352,7 @@ async function installAttempt(env, base, proxy) {
   if (env.kind === 'ssh') {
     if (!env.config.host) return Promise.resolve({ ok: false, code: 1, output: 'SSH 主机名无效' })
     return runRemote(env, env.secret, posixProxyPrefix(proxy) + envPathShell(base), 300000).then((r) => {
-      if (r.ok) clearDetectCache()
+      if (r.ok) { clearDetectCache(); clearDetectSettings() }
       const out = String(r.stdout || '') + String(r.stderr || '')
       return installResult(r.ok, r.code, out || r.error || '')
     })
@@ -313,7 +364,7 @@ async function installAttempt(env, base, proxy) {
       execFile('wsl.exe', ['-d', distro, '--', 'sh', '-c', posixProxyPrefix(proxy) + envPathShell(base)],
         { timeout: 300000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
         (err, stdout, stderr) => {
-          if (!err) clearDetectCache()
+          if (!err) { clearDetectCache(); clearDetectSettings() }
           resolve(installResult(!err, err ? (err.code || 1) : 0, String(stdout || '') + String(stderr || '')))
         })
     })
@@ -338,8 +389,29 @@ async function installAttempt(env, base, proxy) {
       timeout: 300000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
       env: childEnv
     }, (err, stdout, stderr) => {
-      if (!err) { clearDetectCache(); npmCache = { at: 0, path: '' } }
-      resolve(installResult(!err, err ? (err.code || 1) : 0, String(stdout || '') + String(stderr || '')))
+      const done = () => resolve(installResult(!err, err ? (err.code || 1) : 0, String(stdout || '') + String(stderr || '')))
+      if (err) return done()
+      clearDetectCache()
+      clearDetectSettings()
+      npmCache = { at: 0, path: '' }
+      // npm 全局 bin 通常与 npm 同目录（POSIX：<prefix>/bin/npm；Windows：%APPDATA%\\npm\\npm.cmd）。
+      // 立即加入 PATH，后续探测/对话无需重启即可找到刚装好的 claude；再按 npm 的全局
+      // prefix 补一次，覆盖用户在 .npmrc 里自定义了 prefix 的情况。
+      if (path.isAbsolute(npm)) {
+        rememberAgentBin(path.dirname(npm))
+        exec(`"${npm}" prefix -g`, { timeout: 8000, windowsHide: true, maxBuffer: 1024 * 1024 }, (e2, out2) => {
+          const prefix = String(out2 || '').trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || ''
+          if (!e2 && prefix && path.isAbsolute(prefix)) {
+            rememberAgentBin(process.platform === 'win32' ? prefix : path.join(prefix, 'bin'))
+          }
+          done()
+        })
+        return
+      }
+      if (process.platform === 'win32' && process.env.APPDATA) {
+        rememberAgentBin(path.join(process.env.APPDATA, 'npm'))
+      }
+      done()
     })
   })
 }
@@ -464,8 +536,9 @@ module.exports = {
   homeDir,
   sshKey,
   register(ipcMain) {
-    // 上次自动安装的 Node：启动时先补进 PATH，后面的探测/安装/执行体启动都能用
+    // 上次自动安装的 Node / 执行体：启动时先补进 PATH，后面的探测/安装/执行体启动都能用
     try { nodeRuntime.applyInstalledPath() } catch {}
+    try { applySavedAgentBins() } catch {}
     ipcMain.handle('zz:env:scan', (_e, p) => scan(p || {}))
     ipcMain.handle('zz:env:detect', (_e, p) => detect(p || {}))
     ipcMain.handle('zz:env:test', (_e, p) => testConnection(buildEnv(p || {})))

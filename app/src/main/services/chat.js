@@ -9,7 +9,7 @@ const secrets = require('./secrets')
 const changes = require('./changes')
 const remotefs = require('./remotefs')
 const sessionFiles = require('./sessionFiles')
-const { taskJoin, readTextFile, writeTaskTextFile, listTaskDir } = require('./taskfiles')
+const { taskJoin, readTextFile, writeTaskTextFile, listTaskDir, invalidateTextCache } = require('./taskfiles')
 const notes = require('./notes')
 
 const runs = new Map()
@@ -291,7 +291,15 @@ async function pickAgentModel(S, task, session, opts = {}) {
     if (agentUsable(a, available)) { agent = a; break }
   }
   if (!agent) {
-    agent = usableAgents.find((a) => a.kind === 'cli')
+    // 只回退到「确实探测到可用」的已知 CLI；自定义执行体没有探测结果，
+    // 不能因为 agentUsable 对未知项返回 true 就被当成兜底（否则会选中未安装的
+    // cursor-agent 之类，直接 sh: not found）。没有可用项时优先保留任务绑定的
+    // 执行体，让报错指向用户预期的那个。
+    const boundTask = agents.find((a) => task && a.id === task.agent_id)
+    agent = usableAgents.find((a) => a.kind === 'cli' && KNOWN_AGENT_BY_ID.has(a.id))
+      || boundTask
+      || agents.find((a) => a.kind === 'cli' && KNOWN_AGENT_BY_ID.has(a.id))
+      || usableAgents.find((a) => a.kind === 'cli')
       || agents.find((a) => a.kind === 'cli')
       || FALLBACK_AGENT
   }
@@ -423,24 +431,27 @@ function resolveSession(S, taskId, sessionId) {
   return S.ensureSession(taskId)
 }
 
+// 远端任务每次切换都会走这里；这些文件通常只在一轮对话结束时变化，短缓存避免反复 SFTP 读
+const TASK_TEXT_TTL = 15000
+
 async function readMemory(task) {
   if (!task || !task.path) return ''
-  return readTextFile(taskJoin(task.path, '.zzwork', 'memory.md'), MEMORY_LIMIT)
+  return readTextFile(taskJoin(task.path, '.zzwork', 'memory.md'), MEMORY_LIMIT, { ttl: TASK_TEXT_TTL })
 }
 
 // 任务关键信息（账号、密钥、人名等）：用户手写或执行体写入 .zzwork/keyinfo.md
 async function readKeyInfo(task) {
   if (!task || !task.path) return ''
-  return readTextFile(taskJoin(task.path, '.zzwork', 'keyinfo.md'), KEYINFO_LIMIT)
+  return readTextFile(taskJoin(task.path, '.zzwork', 'keyinfo.md'), KEYINFO_LIMIT, { ttl: TASK_TEXT_TTL })
 }
 
 async function readInfo(task) {
   if (!task || !task.path) return ''
-  const next = await readTextFile(taskJoin(task.path, '.zzwork', 'info.md'), BRIEF_LIMIT)
+  const next = await readTextFile(taskJoin(task.path, '.zzwork', 'info.md'), BRIEF_LIMIT, { ttl: TASK_TEXT_TTL })
   if (next) return next
   // 兼容旧任务：根目录 info.md 首次读取时迁入 .zzwork
   const legacy = taskJoin(task.path, 'info.md')
-  const old = await readTextFile(legacy, BRIEF_LIMIT)
+  const old = await readTextFile(legacy, BRIEF_LIMIT, { ttl: TASK_TEXT_TTL })
   if (old && !parseRemotePath(task.path)) {
     try {
       const dir = path.join(task.path, '.zzwork')
@@ -642,8 +653,15 @@ async function init(taskId, sessionId) {
   const S = getStore()
   const task = S.getTask(taskId)
   if (!task) return { task: null, messages: [], sessions: [] }
-  // 打开任务时把 .zzwork/sessions 与 DB 缓存双向收敛（文件为准 + 旧数据惰性迁移）
-  try { await sessionFiles.reconcileTask(task, S) } catch {}
+  // 打开任务时把 .zzwork/sessions 与 DB 缓存双向收敛（文件为准 + 旧数据惰性迁移）。
+  // 远端 transcript 可能很大，SFTP 也可能抖动：最多等 2 秒，随后先用 DB 缓存渲染；
+  // 后台继续同步，避免切任务被一个挂起的远端读操作卡死。
+  const reconcileP = sessionFiles.reconcileTask(task, S).catch(() => {})
+  if (/^ssh:\/\//i.test(String(task.path || ''))) {
+    await Promise.race([reconcileP, new Promise((r) => setTimeout(r, 2000))])
+  } else {
+    await reconcileP
+  }
   const session = resolveSession(S, taskId, sessionId)
   // 任务切换路径：不阻塞在执行体探测上，命中缓存即可，过期后后台刷新
   const { agent, model, env, fallbackFrom } = await pickAgentModel(S, task, session, { blocking: false })
@@ -729,6 +747,14 @@ function finishRun(runId, status, result, usage) {
       markTaskReply(S, entry.taskId)
       post({ type: 'unread', taskId: entry.taskId })
     }
+  }
+  // 本轮可能改写了 memory/keyinfo/info：让下一次读取拿到新内容
+  if (entry && entry.taskId) {
+    try {
+      const t = S.getTask(entry.taskId)
+      if (t && t.path) invalidateTextCache(String(t.path) + path.sep)
+      if (t && t.scope === 'orchestrator' && status === 'done') autoNameOrchestratorTask(entry.taskId).catch(() => {})
+    } catch {}
   }
   if (entry && entry.onFinish) { try { entry.onFinish({ status, result: String(result || ''), usage: usage || null }) } catch {} }
   runs.delete(runId)
@@ -1479,6 +1505,72 @@ async function askTask({ fromTaskId, targetTaskId, targetName, question, depth =
   return { ok: true, task: target.name, q: question, answer }
 }
 
+// 远端共享问询：每个 task 固定一个 kind='share' 会话，保留多轮上下文；
+// 用任务自己的执行体/模型处理，能读取工作区文件，但提示词强制只读。
+const shareAskLocks = new Map()
+function withShareLock(taskId, fn) {
+  const prev = shareAskLocks.get(taskId) || Promise.resolve()
+  const run = prev.catch(() => {}).then(fn)
+  shareAskLocks.set(taskId, run.catch(() => {}))
+  return run
+}
+
+function ensureShareSession(S, task, requesterId, requesterName) {
+  S.ensureSession(task.id)
+  const rid = String(requesterId || '').trim()
+  const list = S.listSessions(task.id).filter((s) => s.kind === 'share')
+  if (rid) {
+    const hit = list.find((s) => String(parseMeta(s.meta).shareRequesterId || '') === rid)
+    if (hit) return hit
+  } else if (list.length) {
+    return list[0]
+  }
+  const label = String(requesterName || rid || '远端访问者').replace(/\s+/g, ' ').trim().slice(0, 40)
+  return S.createSession({
+    taskId: task.id, kind: 'share', title: '共享问询 · ' + label,
+    agentId: task.agent_id || '', modelId: task.model_id || '',
+    meta: { shareRequesterId: rid, shareRequesterName: label }
+  })
+}
+
+function shareAskPrompt(question, fromLabel) {
+  return `【远端共享问询】\n有通过共享链接访问的用户（${fromLabel || '远端访问者'}）向本任务提问：\n${question}\n\n`
+    + '请基于本任务的工作区文件、任务简介/记忆、关键信息和已有上下文直接回答。\n'
+    + '不要介绍你自己的定位、能力或工作方式；只回答用户问的具体内容。\n'
+    + '只读：不要修改/创建/删除文件，不要执行有副作用的命令，不要发送消息或提交任何东西。\n'
+    + '信息不足时直接说明缺少什么，不要编造。'
+}
+
+async function askSharedTask({ taskId, question, fromLabel, requesterId, requesterName }) {
+  const S = getStore()
+  const target = S.getTask(taskId)
+  if (!target) return { ok: false, error: '任务不存在' }
+  if ((target.scope || 'long') === 'board') return { ok: false, error: '该任务不支持远程问答' }
+  const lockKey = taskId + ':' + (requesterId || 'anonymous')
+  return withShareLock(lockKey, async () => {
+    const session = ensureShareSession(S, target, requesterId, requesterName)
+    const answer = await new Promise((resolve) => {
+      let settled = false
+      const done = (v) => { if (!settled) { settled = true; resolve(String(v || '')) } }
+      try {
+        send({
+          taskId: target.id, sessionId: session.id,
+          text: shareAskPrompt(question, fromLabel),
+          onFinish: ({ status }) => {
+            if (status !== 'done') return done('')
+            try {
+              const msgs = S.listMessages(target.id, session.id) || []
+              const last = [...msgs].reverse().find((m) => m.role === 'assistant' && String(m.content || '').trim() && m.kind !== 'aux')
+              done(last ? last.content : '')
+            } catch { done('') }
+          }
+        }).then((x) => { if (!x || !x.runId) done('') }).catch(() => done(''))
+      } catch { done('') }
+    })
+    return { ok: true, answer: answer.trim() || '（共享任务无内容）' }
+  })
+}
+
 // 注入被分享任务的工作区顶层文件树（仅名称），让远端模型有基本上下文
 async function remoteFileTree(task) {
   if (!task || !task.path) return ''
@@ -1611,11 +1703,12 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   const stream = makeStream({ taskId: task.id, sessionId: session.id, runId })
   const post2 = stream.emit
   const meta = { ...parseMeta(task.meta), ...parseMeta(session.meta) }
-  const canAsk = depth < ASK_MAX_DEPTH && (task.scope || 'long') !== 'board'
+  const isShareSession = session.kind === 'share'
+  const canAsk = !isShareSession && depth < ASK_MAX_DEPTH && (task.scope || 'long') !== 'board'
   const isVault = notes.isNotesVaultTask(task)
   const canWiki = isVault || depth < ASK_MAX_DEPTH
   const canNote = isVault
-  const canSuggest = !isVault && depth < ASK_MAX_DEPTH
+  const canSuggest = !isVault && !isShareSession && depth < ASK_MAX_DEPTH
   let selection = { skills: [], mcps: [] }
   try {
     const tenv = env || resolveTaskEnv(S, task)
@@ -1642,6 +1735,9 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
   // AI 总管：只做跨任务分发与汇总，通过本机编排接口操作
   if ((task.scope || '') === 'orchestrator') {
     try { extraParts.push(require('./orchestrator').prompt()) } catch {}
+  }
+  if (isShareSession) {
+    extraParts.push('【共享问询会话】这是远端共享访问者的固定问询会话。只读回答；不要修改文件、执行写操作或发送消息；不要泛泛介绍自己，直接基于任务内容回答。')
   }
   // 本机 claude-code 可用内置浏览器（zzwork-browser MCP）：给模型明确的使用规范
   if (agent.id === 'claude-code' && env && env.kind === 'local') {
@@ -1820,14 +1916,14 @@ async function runCli({ runId, task, session, agent, changes: ch, prompt, env, t
         okv({ content: stripProtoMarkers((result && result.trim()) ? result : roundText), roundText })
       },
       onError: (err) => fail(err),
-      onAsk: ({ requestId, input }) => {
+      onAsk: canAsk ? ({ requestId, input }) => {
         const e = runs.get(runId)
         if (e) { if (!e.asks) e.asks = new Map(); e.asks.set(requestId, input || {}) }
         post2({ type: 'ask', requestId, input })
         if (typeof onAskHook === 'function') {
           try { onAskHook({ requestId, input }) } catch {}
         }
-      }
+      } : undefined
     }).then((runner) => {
       const entry = runs.get(runId)
       if (!entry) { try { runner.kill() } catch {}; return }
@@ -2421,6 +2517,63 @@ function cleanTaskName(raw) {
   return s.slice(0, 30)
 }
 
+// 总管对话：用户没改过默认名（“对话”/“对话 N”）时，第一轮回答后用模型自动起标题。
+// 只尝试一次，避免每轮都调用模型；用户中途重命名则以用户为准。
+const ORCH_DEFAULT_NAME_RE = /^(?:对话|AI 总管|AI 对话)(?:\s+\d+)?$/
+const orchAutoNameJobs = new Map()
+
+function isDefaultOrchestratorName(name) {
+  return ORCH_DEFAULT_NAME_RE.test(String(name || '').trim())
+}
+
+function autoNameOrchestratorTask(taskId) {
+  const running = orchAutoNameJobs.get(taskId)
+  if (running) return running
+  const S = getStore()
+  const task = S.getTask(taskId)
+  if (!task || task.scope !== 'orchestrator') return Promise.resolve({ ok: false })
+  if (!isDefaultOrchestratorName(task.name)) return Promise.resolve({ ok: false, reason: 'has-name' })
+  const meta = parseMeta(task.meta)
+  if (meta.orchestratorAutoNameTried) return Promise.resolve({ ok: false, reason: 'tried' })
+  const p = doAutoNameOrchestratorTask(taskId).finally(() => orchAutoNameJobs.delete(taskId))
+  orchAutoNameJobs.set(taskId, p)
+  return p
+}
+
+async function doAutoNameOrchestratorTask(taskId) {
+  const S = getStore()
+  const task = S.getTask(taskId)
+  if (!task || task.scope !== 'orchestrator' || !isDefaultOrchestratorName(task.name)) return { ok: false }
+  const meta = parseMeta(task.meta)
+  const markTried = () => {
+    try { S.updateTask(taskId, { meta: JSON.stringify({ ...meta, orchestratorAutoNameTried: true }) }) } catch {}
+  }
+  const msgs = (S.listMessages(taskId) || []).filter((m) => (m.kind || 'text') === 'text' && String(m.content || '').trim())
+  const firstUser = msgs.find((m) => m.role === 'user')
+  const lastAi = [...msgs].reverse().find((m) => m.role === 'assistant')
+  if (!firstUser || !lastAi) return { ok: false }
+  const source = `用户第一轮问题：\n${String(firstUser.content || '').slice(0, 2000)}\n\n回答（节选）：\n${String(lastAi.content || '').slice(0, 1500)}`
+  const model = (task.model_id && S.listModels().find((m) => m.id === task.model_id)) || pickDefaultModel(S)
+  const key = keyOf(S, model)
+  if (!model || !key) { markTried(); return { ok: false } }
+  let acc = ''
+  try {
+    await chatStream(modelLike(S, model), key, [{ role: 'user', content: source }],
+      '你是对话命名器。根据用户的第一轮问题和助手的回答，用不超过 12 个汉字给这段对话起一个具体、准确的标题。' +
+      '要求：只输出标题本身，不要解释、不要引号、不要书名号、不要以标点结尾。',
+      (d) => { acc += d })
+  } catch { markTried(); return { ok: false } }
+  const name = cleanTaskName(acc)
+  markTried()
+  if (!name || name === '对话') return { ok: false }
+  // 生成期间用户可能已手动命名，二次确认后再生效
+  const fresh = S.getTask(taskId)
+  if (!fresh || !isDefaultOrchestratorName(fresh.name)) return { ok: false }
+  S.updateTask(taskId, { name })
+  post({ taskId, type: 'taskRenamed', name })
+  return { ok: true, name }
+}
+
 // ---------- 子代理 / 编排 ----------
 
 async function spawnSubagent(p) {
@@ -2621,6 +2774,7 @@ module.exports = {
   spawnSubagent,
   orchestrate,
   askRemote,
+  askSharedTask,
   listAwaiting,
   // 是否有尚未结束的 AI 回合（供退出确认提示「仍有正在运行的任务」）
   hasActiveRuns() {

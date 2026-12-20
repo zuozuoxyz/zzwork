@@ -858,13 +858,14 @@ export async function restoreForTask(taskId) {
     paths = JSON.parse(raw)
   } catch { paths = [] }
   if (!Array.isArray(paths) || !paths.length) return
-  for (const p of paths) {
-    if (!state.fileTabs.some((t) => t.path === p)) {
-      try {
-        const exists = await fsapi('exists', { path: p })
-        if (exists) state.fileTabs.push({ path: p, name: basename(p), dirty: false })
-      } catch {}
-    }
+  // 远端任务的 exists 是一次 SFTP 往返：并行确认，避免多个标签串行等待
+  const known = new Set(state.fileTabs.map((t) => t.path))
+  const restored = await Promise.all(paths.map(async (p) => {
+    if (known.has(p)) return null
+    try { return (await fsapi('exists', { path: p })) ? p : null } catch { return null }
+  }))
+  for (const p of restored) {
+    if (p && !state.fileTabs.some((t) => t.path === p)) state.fileTabs.push({ path: p, name: basename(p), dirty: false })
   }
   emit('tabs-changed')
 }

@@ -555,7 +555,7 @@ function makeStore(log) {
     },
     ensureSession(taskId) {
       // 跳过跨任务询问（kind='ask'）这类隐藏会话，避免被当成主会话
-      const list = S.listSessions(taskId).filter((s) => s.kind !== 'ask')
+      const list = S.listSessions(taskId).filter((s) => s.kind !== 'ask' && s.kind !== 'share')
       if (list.length) return list[0]
       const task = S.getTask(taskId)
       if (!task) return null

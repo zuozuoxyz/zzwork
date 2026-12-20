@@ -23,6 +23,9 @@ const shareRelay = require('../services/shareRelay')
 const backup = require('../services/backup')
 const { clipboard, nativeImage, protocol } = require('electron')
 
+// core/agentRunner 不能直接 require main/services（打包后相对路径失效），由主进程注入远程文件实现
+require('../../core/remoteBridge').setRemoteFs(require('../services/remotefs'))
+
 function registerAll(ipcMain, getWin) {
   store.register(ipcMain)
   secrets.register(ipcMain)

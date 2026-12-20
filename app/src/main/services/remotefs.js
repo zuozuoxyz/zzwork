@@ -29,8 +29,22 @@ function openSftp(envId) {
   return p
 }
 
+// SFTP 连接可能被网络/隧道半断，回调永远不来；给每次操作加超时，
+// 让上层（文件树、会话同步、终端）能失败重连，而不是整个界面一直转圈。
+const OP_TIMEOUT = 30000
+function withTimeout(p, ms, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms)
+    p.then(
+      (v) => { clearTimeout(timer); resolve(v) },
+      (e) => { clearTimeout(timer); reject(e) }
+    )
+  })
+}
 function call(envId, fn) {
-  return openSftp(envId).then(({ sftp }) => fn(sftp)).catch((e) => { conns.delete(envId); throw e })
+  const p = openSftp(envId).then(({ sftp }) => fn(sftp))
+  return withTimeout(p, OP_TIMEOUT, '远程文件操作超时（30 秒），请检查网络或 SSH 连接')
+    .catch((e) => { conns.delete(envId); throw e })
 }
 
 const op = (sftp, m, ...a) => new Promise((res, rej) => sftp[m](...a, (err, r) => (err ? rej(err) : res(r))))

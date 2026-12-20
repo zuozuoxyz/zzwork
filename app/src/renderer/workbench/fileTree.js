@@ -8,6 +8,21 @@ import { showContextMenu } from '../components/contextMenu.js'
 import { toast } from '../components/toast.js'
 
 const expanded = new Set()
+// 远端目录列表缓存：SFTP readdir 有往返延迟，来回切任务时先复用短时间内的结果；
+// 回合结束 / 磁盘事件 / 手动刷新都会清掉。
+const remoteDirCache = new Map()
+const REMOTE_DIR_TTL = 15000
+
+async function readDirCached(dirPath, force) {
+  const remote = !isLocalRoot(dirPath)
+  if (remote && !force) {
+    const hit = remoteDirCache.get(dirPath)
+    if (hit && Date.now() - hit.at < REMOTE_DIR_TTL) return hit.list
+  }
+  const list = await fsapi('readDir', { path: dirPath })
+  if (remote) remoteDirCache.set(dirPath, { at: Date.now(), list })
+  return list
+}
 // 每个目录最近一次「展开」的代号：快速来回点目录时，若期间又被点击/收起，丢弃迟到的
 // 并发 readDir 构建结果，避免同一目录的子项被插入多份而出现重复/错序。
 const openSeq = new Map()
@@ -77,6 +92,7 @@ async function moveEntry(destDir, container) {
   if (src.dir && isUnderPath(src.path, destDir)) return
   const target = joinPath(destDir, src.name)
   try { await fsapi('rename', { from: src.path, to: target }) } catch (e) { toast('移动失败：' + e.message, 'err', 4000); return }
+  remoteDirCache.clear()
   remapExpanded(src.path, target)
   await closeTabsUnder(src.path)
   await renderFileTree(container, container.__ftOpts)
@@ -91,6 +107,7 @@ async function copyEntry(destDir, container) {
   try {
     const r = await fsapi('copyInto', { destDir, paths: [src.path] })
     if (r && r.failed && r.failed.length) throw new Error(r.failed[0].error)
+    remoteDirCache.clear()
     toast(`已复制 ${src.name}`)
   } catch (e) { toast('复制失败：' + (e.message || String(e)), 'err', 4000); return }
   await renderFileTree(container, container.__ftOpts)
@@ -116,6 +133,10 @@ async function importExternal(dt, destDir) {
 export async function renderFileTree(container, opts = {}) {
   // 记住本次渲染选项，供内部新建/重命名/删除/移动后的重渲染复用（侧栏树不带 opts，回退到 activeTask）
   container.__ftOpts = opts
+  const force = !!container.__forceRefresh
+  const forceGit = !!container.__forceGit
+  container.__forceRefresh = false
+  container.__forceGit = false
   const task = opts.task || activeTask()
   const root = opts.root || (task && task.path)
   container.__ftRoot = root || ''
@@ -146,7 +167,11 @@ export async function renderFileTree(container, opts = {}) {
 
     container.querySelector('#ftNewFile').addEventListener('click', () => newEntry(root, false, container))
     container.querySelector('#ftNewDir').addEventListener('click', () => newEntry(root, true, container))
-    container.querySelector('#ftRefresh').addEventListener('click', () => renderFileTree(container, container.__ftOpts))
+    container.querySelector('#ftRefresh').addEventListener('click', () => {
+      container.__forceRefresh = true
+      container.__forceGit = true
+      renderFileTree(container, container.__ftOpts)
+    })
     container.querySelector('#ftReveal').addEventListener('click', () => fsapi('reveal', { path: root }).catch((e) => toast(e.message, 'err')))
 
     const body = container.querySelector('#ftreeBody')
@@ -158,7 +183,7 @@ export async function renderFileTree(container, opts = {}) {
         { label: '新建文件', icon: 'file-plus', action: () => newEntry(root, false, container) },
         { label: '新建文件夹', icon: 'folder-plus', action: () => newEntry(root, true, container) },
         { sep: true },
-        { label: '刷新', icon: 'rotate-cw', action: () => renderFileTree(container, container.__ftOpts) },
+        { label: '刷新', icon: 'rotate-cw', action: () => { container.__forceRefresh = true; container.__forceGit = true; renderFileTree(container, container.__ftOpts) } },
         { label: '在资源管理器中显示', icon: 'external-link', action: () => fsapi('reveal', { path: root }).catch((err) => toast(err.message, 'err')) }
       ])
     })
@@ -192,24 +217,24 @@ export async function renderFileTree(container, opts = {}) {
   }
 
   // 先出树（不阻塞），git 改动状态随后异步加载并原子重绘装饰
-  await rebuild(container, root)
+  await rebuild(container, root, force)
   const nb = container.querySelector('#ftreeBody')
   if (nb && prevScroll) nb.scrollTop = prevScroll
-  loadGitStatus(container, root, task)
+  loadGitStatus(container, root, task, forceGit)
     .then(() => {
       if (container.__ftRoot !== root || !container.isConnected || !container.querySelector('#ftreeBody')) return
-      return rebuild(container, root)
+      return rebuild(container, root, false)
     })
     .catch(() => {})
 }
 
-async function rebuild(container, root) {
+async function rebuild(container, root, force) {
   const body = container.querySelector('#ftreeBody')
   if (!body) return
   const scroll = body.scrollTop
   // 在脱离文档的临时容器里建好再一次性替换，避免出现空树窗口
   const fresh = document.createElement('div')
-  await buildTree(fresh, container, root, 0)
+  await buildTree(fresh, container, root, 0, null, !!force)
   body.replaceChildren(...fresh.childNodes)
   body.scrollTop = scroll
   refreshIcons()
@@ -280,7 +305,10 @@ on('changes-updated', () => {
   clearTimeout(gitRefreshTimer)
   gitRefreshTimer = setTimeout(() => {
     for (const c of document.querySelectorAll('#filesTree, #boardSideFiles')) {
-      if (c.__ftRoot && c.offsetParent) renderFileTree(c, c.__ftOpts).catch(() => {})
+      if (c.__ftRoot && c.offsetParent) {
+        c.__forceGit = true
+        renderFileTree(c, c.__ftOpts).catch(() => {})
+      }
     }
   }, 400)
 })
@@ -292,6 +320,7 @@ let fsReloadAll = false
 const fsChanged = new Set()
 
 function scheduleFsRefresh(paths) {
+  remoteDirCache.clear()
   if (paths === null) fsReloadAll = true
   else for (const p of paths) if (p) fsChanged.add(p)
   clearTimeout(fsRefreshTimer)
@@ -306,7 +335,10 @@ function scheduleFsRefresh(paths) {
 async function refreshFileViews(changed) {
   // 树结构/新增/删除：整棵重渲染（保留展开与滚动位置）
   for (const c of document.querySelectorAll('#filesTree, #boardSideFiles')) {
-    if (c.__ftRoot && c.offsetParent) renderFileTree(c, c.__ftOpts).catch(() => {})
+    if (c.__ftRoot && c.offsetParent) {
+      c.__forceGit = true
+      renderFileTree(c, c.__ftOpts).catch(() => {})
+    }
   }
   // 已打开文件：未修改的 tab 直接与磁盘对齐
   for (const tab of [...state.fileTabs]) {
@@ -326,9 +358,9 @@ onFsEvent(({ root, paths } = {}) => {
 // 执行体回合结束 / 存盘等已知改动：无视平台，统一刷新
 on('files-changed', () => scheduleFsRefresh(null))
 
-async function buildTree(body, host, dirPath, depth, after) {
+async function buildTree(body, host, dirPath, depth, after, force) {
   let list = []
-  try { list = await fsapi('readDir', { path: dirPath }) } catch (e) {
+  try { list = await readDirCached(dirPath, force) } catch (e) {
     const div = document.createElement('div')
     div.className = 'empty'
     div.textContent = `无法读取目录：${e.message}`
@@ -486,9 +518,9 @@ function statusInfo(code) {
 }
 
 // 拉取任务目录（root）内（含子目录仓库）的 git 状态，构建「绝对路径 → 状态」与「含改动的目录集合」存到 container.__git
-async function loadGitStatus(container, root, task) {
+async function loadGitStatus(container, root, task, force) {
   let res = { isGit: false, entries: [] }
-  try { res = await fsapi('gitStatusTree', { path: root, taskId: task && task.id }) } catch {}
+  try { res = await fsapi('gitStatusTree', { path: root, taskId: task && task.id, force: !!force }) } catch {}
   const files = new Map()
   const dirs = new Set()
   const nr = normSlash(root)
@@ -520,6 +552,7 @@ async function newEntry(dirPath, isDir, container) {
     if (isDir) await fsapi('mkdir', { path: target })
     else await fsapi('writeFile', { path: target, content: '' })
   } catch (e) { toast('创建失败：' + e.message, 'err', 4000); return }
+  remoteDirCache.clear()
   if (dirPath) expanded.add(dirPath)
   await renderFileTree(container, container.__ftOpts)
   if (!isDir) {
@@ -534,6 +567,7 @@ async function renameEntry(it, container) {
   if (!name || name === it.name) return
   const target = joinPath(dirname(it.path), name)
   try { await fsapi('rename', { from: it.path, to: target }) } catch (e) { toast('重命名失败：' + e.message, 'err', 4000); return }
+  remoteDirCache.clear()
   if (expanded.has(it.path)) { expanded.delete(it.path); expanded.add(target) }
   if (state.activeFile === it.path) { try { await closeFile(it.path) } catch {} }
   await renderFileTree(container, container.__ftOpts)
@@ -547,6 +581,7 @@ async function deleteEntry(it, container) {
   if (!ok) return
   if (state.activeFile === it.path) { try { await closeFile(it.path) } catch {} }
   try { await fsapi('delete', { path: it.path }) } catch (e) { toast('删除失败：' + e.message, 'err', 4000); return }
+  remoteDirCache.clear()
   await renderFileTree(container, container.__ftOpts)
   toast('已删除 ' + it.name)
 }

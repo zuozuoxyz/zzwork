@@ -1,7 +1,7 @@
 // 新手指引向导：登录后从 vas-api 拉取引导配置，按「模型 → 智能体 → Skills」引导完成基础配置。
 // 框架固定，具体内容（提供方/BaseURL/模型ID/代理/API Key 获取说明/智能体/Skills 安装命令）均来自 vas-api。
 import { store, env as envApi, secrets, onboard as onboardApi, chat, onChatEvent } from '../lib/api.js'
-import { state, on } from '../lib/state.js'
+import { state, on, emit } from '../lib/state.js'
 import { $, esc, ic, refreshIcons } from '../lib/ui.js'
 import { reloadProviders, reloadModels, reloadEnvs } from '../lib/data.js'
 import { toast } from '../components/toast.js'
@@ -84,7 +84,10 @@ export async function refreshButton() {
 }
 
 async function maybeAutoOpen(vendor) {
+  // 首次使用引导会明确提示用户自己点击「运行新手指引」，这里不要抢先弹出
+  if (window.__zzworkFirstRunGuide) return
   if (await needsOnboarding(vendor)) await openWizard({ vendor, auto: true })
+  else emit('onboarding-not-needed', { vendor })
 }
 
 export function closeWizard() {
@@ -376,6 +379,24 @@ async function submitAgents() {
         return
       }
     }
+    if (status) status.textContent = '安装完成，正在检测执行体…'
+    // 安装后立刻强制重探一次：清掉安装前「未安装」的探测缓存，确保下一步 Skills
+    // 能马上用刚装好的执行体运行，不需要重启应用。
+    let det2 = null
+    try { det2 = await envApi('detect', { kind: 'local', force: true }) } catch {}
+    if (det2 && Array.isArray(det2.list)) cur.detect = det2
+    const missing = det2 && Array.isArray(det2.ids)
+      ? toInstall.filter((id) => !det2.ids.includes(id))
+      : []
+    if (missing.length) {
+      if (status) status.textContent = ''
+      if (errEl) {
+        errEl.hidden = false
+        errEl.textContent = `安装命令已完成，但没有检测到可用的 ${missing.map(nameOf).join('、')}。`
+          + '请确认 Node.js 22+ 已安装、npm 全局 bin 在 PATH 中，然后再次点击「安装并继续」重试。'
+      }
+      return
+    }
     if (status) status.textContent = '安装完成，正在保存默认执行体…'
     const def = cur.agentSel.has('claude-code') ? 'claude-code' : ([...cur.agentSel][0] || '')
     await setDefaultAgent(def)
@@ -553,4 +574,5 @@ async function finishOnboarding() {
   closeWizard()
   await refreshButton()
   toast('新手指引已完成')
+  try { emit('onboarding-done', { vendor }) } catch {}
 }

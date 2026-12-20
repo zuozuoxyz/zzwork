@@ -388,7 +388,7 @@ module.exports = {
       const task = p.taskId ? S.getTask(p.taskId) : null
       const fakeTask = task || { path: p.path }
       const env = resolveTaskEnv(S, fakeTask)
-      return require('./changes').repoStatusDeep(fakeTask, env, p.path || fakeTask.path)
+      return require('./changes').repoStatusDeep(fakeTask, env, p.path || fakeTask.path, { force: !!(p && p.force) })
     })
     // 编辑器：某文件相对其仓库 HEAD 的行内改动（按文件就近找仓库，支持子目录子仓）
     ipcMain.handle('zz:fs:fileDiff', async (_e, p) => {

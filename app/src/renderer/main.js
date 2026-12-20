@@ -27,6 +27,7 @@ import { initTerminalView, attachTaskTerminal } from './workbench/terminal.js'
 import { initUpdate } from './update.js'
 import { initQuitConfirm } from './lib/quitconfirm.js'
 import { initOnboarding } from './workbench/onboarding.js'
+import { initFirstRunGuide, maybeShowFirstRunGuide } from './workbench/firstRun.js'
 
 // 平台标记（供标题栏等布局使用）：macOS 原生红绿灯在左上角，品牌区需要改放右侧。
 try { document.documentElement.dataset.platform = (window.zzwork && window.zzwork.platform) || '' } catch {}
@@ -353,6 +354,9 @@ async function openOrchestrator() {
       const r = await invoke('orchestrator', 'ensure')
       if (!r || !r.taskId) throw new Error('对话任务创建失败')
       taskId = r.taskId
+      // 新建的总管任务必须先进本地任务表，否则 selectTask 找不到它，
+      // 会把 orchMode 判成 false，表现为第一次点「对话」没真正进入。
+      await reloadTasks()
     }
     await selectTask(taskId)
     showPane('ai')
@@ -641,6 +645,7 @@ function bindEvents() {
 
   on('select-task', selectTask)
   on('open-item', openItem)
+  on('open-orchestrator', () => { openOrchestrator().catch(() => {}) })
   on('close-item', closeItem)
   on('open-inbox', openInbox)
   on('close-inbox', closeInbox)
@@ -803,6 +808,7 @@ async function boot() {
     initUpdate()
     initQuitConfirm()
     initOnboarding()
+    initFirstRunGuide()
     await initSideSplit()
     bindEvents()
     // 总管通过本机接口新建任务/看板/笔记后，主进程通知刷新侧栏
@@ -836,6 +842,7 @@ async function boot() {
 
     updateInboxBadge().catch(() => {})
     refreshIcons()
+    maybeShowFirstRunGuide().catch(() => {})
 
     // 后台刷新远端 Skills 与各环境执行体状态，不阻塞界面
     ;(async () => {

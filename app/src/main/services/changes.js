@@ -668,10 +668,11 @@ async function repoStatus(task, env, root) {
   const e = env || resolveEnv(dir, {})
   try {
     const git = gitFor(e, dir)
-    const inside = (await git(['rev-parse', '--is-inside-work-tree']) || '').trim()
-    if (inside !== 'true') return { isGit: false, entries: [] }
-    // --show-prefix：当前目录相对仓库根（含尾斜杠；目录即仓库根时为空）
-    const prefix = (await git(['rev-parse', '--show-prefix']) || '').trim()
+    // 一次 rev-parse 同时拿两个值，远端少一次 SSH 连接/握手
+    const probe = (await git(['rev-parse', '--is-inside-work-tree', '--show-prefix']) || '').trim().split(/\r?\n/)
+    if ((probe[0] || '').trim() !== 'true') return { isGit: false, entries: [] }
+    // 第二行是 --show-prefix：当前目录相对仓库根（含尾斜杠；目录即仓库根时为空）
+    const prefix = (probe[1] || '').trim()
     const raw = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'])
     const entries = []
     const tokens = String(raw || '').split('\0')
@@ -796,10 +797,21 @@ async function fileDiff(task, env, filePath, text) {
 
 // 文件树用：在 root（任务目录）范围内聚合「根/祖先仓」与各子目录仓库的状态条目。
 // 子仓发现仅对本地目录做（远程逐个探测代价过高，退回根仓状态）。
-async function repoStatusDeep(task, env, root) {
+// 文件树 Git 装饰：远端每次都要开 SSH 跑 git status，来回切任务时缓存一小段时间；
+// 本地深扫子仓库也可能较慢，同样缓存。显式刷新（force）时绕过。
+const repoStatusCache = new Map()
+const STATUS_TTL_REMOTE = 15000
+const STATUS_TTL_LOCAL = 5000
+
+async function repoStatusDeep(task, env, root, opts) {
   const dir = root || (task && task.path)
   if (!dir) return { isGit: false, entries: [] }
   const e = env || resolveEnv(dir, {})
+  const remote = e.kind === 'ssh' || /^ssh:\/\//i.test(String(dir))
+  const ttl = remote ? STATUS_TTL_REMOTE : STATUS_TTL_LOCAL
+  const key = String((task && task.id) || '') + '|' + dir
+  const hit = repoStatusCache.get(key)
+  if (!(opts && opts.force) && hit && Date.now() - hit.at < ttl) return hit.res
   const out = []
   const seen = new Set()
   const addRepo = async (repoDir, prefixRel) => {
@@ -832,7 +844,9 @@ async function repoStatusDeep(task, env, root) {
     }
     await walk(dir, '', 0)
   }
-  return { isGit: out.length > 0, entries: out }
+  const res = { isGit: out.length > 0, entries: out }
+  repoStatusCache.set(key, { at: Date.now(), res })
+  return res
 }
 
 module.exports = { collect, saveCheckpoint, saveBaseline, checkpoint, parseMeta, snapshotTree, diffSnapshots, captureTurn, turnDiff, repoStatus, repoStatusDeep, fileOriginal, fileDiff }

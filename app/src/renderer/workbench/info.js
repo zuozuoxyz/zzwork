@@ -10,6 +10,20 @@ import { showContextMenu } from '../components/contextMenu.js'
 let shareSelectedUsers = []
 let shareSelectedTaskId = ''
 let shareSelectedDirty = false
+
+// 任务信息页的关键信息：远端任务每次切换都 stat+read 一次太慢，短缓存 20 秒；
+// 手动保存时直接更新缓存，回合结束后由 keyinfo-updated / 重新打开自然刷新。
+const keyinfoCache = new Map()
+async function readKeyinfoCached(task) {
+  const key = task.id
+  const hit = keyinfoCache.get(key)
+  if (hit && Date.now() - hit.at < 20000) return hit.text
+  const path = joinPath(task.path, '.zzwork/keyinfo.md')
+  let text = ''
+  try { text = await fsapi('readFile', { path }) } catch { text = '' }
+  keyinfoCache.set(key, { at: Date.now(), text: String(text || '') })
+  return text
+}
 try {
   window.zzwork.on('share:changed', ({ taskId } = {}) => {
     if (!taskId || taskId === state.taskId) renderInfo().catch(() => {})
@@ -23,6 +37,7 @@ on('brief-updated', ({ taskId, brief }) => {
   if (cell) cell.textContent = brief || '（暂无简介，对话结束后会自动更新）'
 })
 on('keyinfo-updated', ({ taskId, content }) => {
+  keyinfoCache.set(taskId, { at: Date.now(), text: String(content || '') })
   if (state.taskId !== taskId) return
   const box = document.getElementById('keyinfoBox')
   if (!box || document.activeElement === box || box.value === content) return
@@ -82,7 +97,9 @@ function envDescOf(e) {
 // 按任务环境识别执行体（结果缓存），完成后重渲染该任务信息
 async function ensureDetected(desc, taskId) {
   const hit = state.detected[desc.key]
-  if ((hit && Date.now() - (hit.at || 0) < 60000) || detecting.has(desc.key)) return
+  // 远端探测每条命令都要新开 SSH 连接：缓存久一点；本机保持原来的 1 分钟。
+  const ttl = desc.kind === 'local' ? 60000 : 10 * 60 * 1000
+  if ((hit && Date.now() - (hit.at || 0) < ttl) || detecting.has(desc.key)) return
   detecting.add(desc.key)
   try {
     const r = await envApi('detect', {
@@ -229,10 +246,7 @@ export async function renderInfo() {
   const groupLabel = (g) => { const parts = []; let c = g, n = 0; while (c && n++ < 50) { parts.unshift(c.name); c = c.parent_id ? groupById.get(c.parent_id) : null } return parts.join(' / ') }
   if (seq !== renderSeq) return
   const keyinfoPath = joinPath(task.path, '.zzwork/keyinfo.md')
-  let keyinfo = ''
-  try {
-    if (await fsapi('exists', { path: keyinfoPath })) keyinfo = await fsapi('readFile', { path: keyinfoPath })
-  } catch { keyinfo = '' }
+  const keyinfo = await readKeyinfoCached(task)
 
   const topSessions = sessions.filter((s) => s.kind !== 'subagent' && s.kind !== 'ask')
   const sessionRows = topSessions.length ? topSessions.map((s) => `<div class="sessrow" data-session="${esc(s.id)}" title="点击打开，右键更多操作">
@@ -409,6 +423,7 @@ export async function renderInfo() {
   $('#refreshBriefBtn').addEventListener('click', () => refreshBrief(task.id))
 
   const saveKeyinfo = debounce(async (value) => {
+    keyinfoCache.set(task.id, { at: Date.now(), text: String(value || '') })
     try { await fsapi('writeFile', { path: keyinfoPath, content: value }) } catch (e) { toast('关键信息保存失败：' + e.message, 'err') }
   }, 700)
   $('#keyinfoBox').addEventListener('input', (e) => saveKeyinfo(e.target.value))

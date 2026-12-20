@@ -358,7 +358,13 @@ async function handleJob(worker, job) {
     if (job.action === 'ask') {
       const question = String((job.payload && job.payload.question) || '').trim()
       if (!question) return submitJob(worker, job, false, null, '缺少问题', 'invalid_question')
-      const r = await chat.askRemote(task.id, question, '共享访问者')
+      const r = await chat.askSharedTask({
+        taskId: task.id,
+        question,
+        fromLabel: (job.payload && job.payload.requester_name) || '远端访问者',
+        requesterId: (job.payload && job.payload.requester_id) || 'anonymous',
+        requesterName: (job.payload && job.payload.requester_name) || ''
+      })
       if (!r || r.ok === false) return submitJob(worker, job, false, null, (r && r.error) || '只读问答失败', 'ask_failed')
       await submitJob(worker, job, true, { answer: String(r.answer || '') })
       return

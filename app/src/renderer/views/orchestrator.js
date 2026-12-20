@@ -73,9 +73,9 @@ function getFlow(id) {
   return f
 }
 
-function newTurn(id, runId) {
+function newTurn(id, runId, force) {
   const f = getFlow(id)
-  let t = runId ? f.turns.find((x) => x.runId === runId) : null
+  let t = runId && !force ? f.turns.find((x) => x.runId === runId) : null
   if (t) return t
   t = { uid: ++flowUid, runId: runId || '', userMid: '', assistantMid: '', at: Date.now(), live: true, order: [], nodes: new Map() }
   f.turns.push(t)
@@ -95,7 +95,7 @@ function liveTurn(id) {
 function upsertFlowNode(turn, key, patch) {
   let n = turn.nodes.get(key)
   if (!n) {
-    n = { key, name: patch.name || '任务', kind: patch.kind || 'task', taskId: patch.taskId || '', status: 'created', prompt: '', reply: '', error: '', runs: 0, ask: null, runIds: [] }
+    n = { key, name: patch.name || '任务', kind: patch.kind || 'task', taskId: patch.taskId || '', status: 'created', prompt: '', reply: '', error: '', runs: 0, ask: null, runIds: [], startedAt: 0 }
     turn.nodes.set(key, n)
     turn.order.push(key)
   }
@@ -121,8 +121,15 @@ function handleFlowEvent(ev) {
     const prev = turn.nodes.get(nodeKey)
     upsertFlowNode(turn, nodeKey, {
       name: ev.name, kind: ev.kind || 'task', taskId: ev.taskId || '',
-      status: 'running', prompt: ev.prompt || '',
-      runs: (Number(prev && prev.runs) || 0) + 1, ask: null
+      status: 'running', prompt: ev.prompt || '', reply: '', error: '',
+      runs: (Number(prev && prev.runs) || 0) + 1, ask: null, startedAt: Date.now()
+    })
+  } else if (ev.type === 'run-linked') {
+    // wait:false 的第一条 run-start 还没有 runId；拿到后补记，不重复计 runs
+    const prev = turn.nodes.get(nodeKey)
+    const runIds = [...new Set([...(prev && prev.runIds || []), ...(ev.runId ? [ev.runId] : [])])]
+    upsertFlowNode(turn, nodeKey, {
+      name: ev.name, kind: ev.kind || 'task', taskId: ev.taskId || '', runIds
     })
   } else if (ev.type === 'ask') {
     const prev = turn.nodes.get(nodeKey)
@@ -236,6 +243,7 @@ function renderTurn(turn) {
     return `<div class="ofnode ${esc(n.status)}"${n.taskId ? ` data-trace="${esc(n.taskId)}" data-name="${esc(n.name)}" data-node="${esc(n.key)}"` : ''} title="${esc(n.name)}">
       <div class="ofh">${ic(FLOW_ICON[n.kind] || 'list-todo', 12)}${sp}<span class="ofnm">${esc(n.name)}</span><span class="ofkind ${esc(n.kind || 'task')}">${esc(FLOW_KIND[n.kind] || '中长期')}</span>${runBadge}<span class="ofst">${esc(FLOW_STATUS[n.status] || n.status)}</span></div>
       ${sub ? `<div class="ofsub">${esc(String(sub).slice(0, 160))}</div>` : ''}
+      ${n.taskId && n.status !== 'asking' ? `<div class="oftrace">${ic('scan-eye', 10)} 查看过程</div>` : ''}
       ${n.status === 'asking' ? askCardHtml(n, turn, flowUidOf(turn)) : ''}
     </div>`
   }).join('')
@@ -311,14 +319,22 @@ async function repairFlowAnchors() {
   let init = null
   try { init = await chatApi('init', { taskId: mountedTaskId }) } catch { return }
   const msgs = Array.isArray(init.messages) ? init.messages : []
+  // 同一 runId 可能有多段执行流（运行中追加）：user/assistant 锚点只补到对应段
+  const firstByRun = new Map()
+  const lastByRun = new Map()
+  for (const t of f.turns) {
+    if (!t.runId) continue
+    if (!firstByRun.has(t.runId)) firstByRun.set(t.runId, t)
+    lastByRun.set(t.runId, t)
+  }
   let changed = false
   for (const t of need) {
     const rid = String(t.runId)
-    if (!t.userMid) {
+    if (!t.userMid && firstByRun.get(t.runId) === t) {
       const u = msgs.find((m) => m.role === 'user' && String(m.run_id || '') === rid)
       if (u && u.id) { t.userMid = u.id; changed = true }
     }
-    if (!t.assistantMid) {
+    if (!t.assistantMid && lastByRun.get(t.runId) === t) {
       const a = [...msgs].reverse().find((m) => m.role === 'assistant' && String(m.run_id || '') === rid)
       if (a && a.id) { t.assistantMid = a.id; changed = true }
     }
@@ -496,7 +512,9 @@ async function reconcileFlow() {
     for (const n of t.nodes.values()) {
       if (!n.taskId) continue
       const staleError = n.status === 'error' && /子任务未返回结果|本轮已结束|上一轮已结束/.test(n.error || '')
-      if (n.status === 'running' || n.status === 'asking' || staleError) ids.add(n.taskId)
+      // 刚 run-start、还没关联 runId 的节点也要校准：否则可能被任务上一条旧 run 标成已完成
+      const unlinked = !!n.startedAt && !(Array.isArray(n.runIds) ? n.runIds.length : 0)
+      if (n.status === 'running' || n.status === 'asking' || staleError || unlinked) ids.add(n.taskId)
     }
   }
   if (!ids.size) return
@@ -513,8 +531,17 @@ async function reconcileFlow() {
     for (const n of t.nodes.values()) {
       const last = n.taskId && state.get(n.taskId)
       if (!last) continue
+      // 只认属于这个节点的运行记录：runIds 精确匹配；刚 run-start 还没拿到 runId 时，
+      // 用启动时间排除该任务上一条已完成的旧 run（否则新节点会被旧结果直接标成已完成）。
+      const runIds = Array.isArray(n.runIds) ? n.runIds : []
+      const lastAt = Date.parse(last.started_at || '') || 0
+      const nodeAt = Number(n.startedAt) || 0
+      const belongs = runIds.includes(last.id)
+        || (!!nodeAt && lastAt >= nodeAt - 5000)
+        || (!runIds.length && !nodeAt)
+      if (!belongs) continue
       if (last.status === 'running') {
-        if (n.status === 'error' || n.status === 'created') { n.status = 'running'; n.error = ''; changed = true }
+        if (n.status !== 'running' && n.status !== 'asking') { n.status = 'running'; n.error = ''; n.reply = ''; changed = true }
         continue
       }
       if (n.status === 'asking') continue
@@ -549,21 +576,33 @@ export function initOrchestratorView() {
   startFlowWatch()
   onChatEvent((ev) => {
     if (!ev || ev.taskId !== mountedTaskId) return
+    if (ev.type === 'taskRenamed') {
+      // 第一轮后自动命名 / 用户重命名：同步侧栏和顶部标题
+      if (currentTask && currentTask.id === ev.taskId) currentTask = { ...currentTask, name: ev.name }
+      reloadTasks().then(() => {
+        refreshSessions().catch(() => {})
+        emit('tasks-changed')
+      }).catch(() => {})
+      return
+    }
     const f = getFlow(mountedTaskId)
-    // 每次用户发消息 = 新一轮：旧回合保留，新回合挂一条新的执行流
-    if (ev.type === 'user' && !ev.injected) {
+    // 每次用户发消息 = 一段执行流：普通消息新开一轮；运行中追加（injected）也新开一段，
+    // 但复用同一个 runId。否则追加后新分发的子任务会混进上一段流程图，状态互相覆盖。
+    if (ev.type === 'user') {
       for (const t of f.turns) t.live = false
-      const t = newTurn(mountedTaskId, ev.runId || '')
+      const t = newTurn(mountedTaskId, ev.runId || '', !!ev.injected)
       t.live = true
+      t.at = Date.now()
       t.userMid = ev.messageId || t.userMid || ''
       f.currentRunId = t.runId
       saveFlow(mountedTaskId)
       return
     }
     if (ev.type === 'done') {
-      const t = (ev.runId && f.turns.find((x) => x.runId === ev.runId)) || liveTurn(mountedTaskId)
+      const same = ev.runId ? f.turns.filter((x) => x.runId === ev.runId) : []
+      const t = (same.length && ([...same].reverse().find((x) => x.live) || same[same.length - 1])) || liveTurn(mountedTaskId)
       if (t) {
-        t.live = false
+        for (const x of f.turns) if (x.runId === t.runId || x === t) x.live = false
         t.assistantMid = ev.messageId || t.assistantMid || ''
         t.at = Date.now()
         if (f.currentRunId === t.runId) f.currentRunId = ''

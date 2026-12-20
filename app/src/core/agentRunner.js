@@ -4,6 +4,7 @@ const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const { splitCommand, spawnCommand, commandParts } = require('./mcpTest')
+const remoteBridge = require('./remoteBridge')
 
 // 已知 CLI 智能体（在任务所在环境检测是否安装；PATH 找不到时再查常见安装位置。
 // 仅以可执行文件 + --version 为准，避免仅有 ~/.zcode 之类数据目录就误判为可用）
@@ -72,11 +73,35 @@ function detectGitBash() {
 
 // ---- 安装检测（结果缓存 60s / 环境）----
 const detectCache = new Map()
-function clearDetectCache() { detectCache.clear(); gitBashCache = undefined }
+const shellWhichCache = new Map()
+function clearDetectCache() { detectCache.clear(); shellWhichCache.clear(); gitBashCache = undefined }
 function sh(cmd, timeoutMs) {
   return new Promise((resolve) => {
     exec(cmd, { timeout: timeoutMs || 6000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
   })
+}
+// GUI 启动的应用拿不到用户 shell 配置里的 PATH。原生探测和常见目录都没找到时，
+// 再问一次登录 shell（zsh -lc / -lic），拿到用户在终端里实际可用的绝对路径。
+async function loginShellWhich(name) {
+  if (process.platform === 'win32' || !name) return ''
+  const key = String(name)
+  const hit = shellWhichCache.get(key)
+  if (hit && Date.now() - hit.at < 60000) return hit.path
+  const shell = process.env.SHELL || '/bin/zsh'
+  const run = (flag) => new Promise((resolve) => {
+    execFile(shell, [flag, `command -v '${key.replace(/'/g, `'\\''`)}'`],
+      { timeout: 6000, windowsHide: true, maxBuffer: 256 * 1024 },
+      (err, stdout) => {
+        if (err) return resolve('')
+        const lines = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        const p = [...lines].reverse().find((s) => s.startsWith('/'))
+        resolve(p && fs.existsSync(p) ? p : '')
+      })
+  })
+  let pathHit = await run('-lc')
+  if (!pathHit) pathHit = await run('-lic')
+  shellWhichCache.set(key, { at: Date.now(), path: pathHit })
+  return pathHit
 }
 
 // ---- PATH 之外的常见安装位置（Windows：应用内自装 / GUI 应用随附 CLI）----
@@ -140,6 +165,8 @@ async function findAgentExe(id) {
       path.join(home, 'Library', 'pnpm'),
       path.join(home, '.local', 'share', 'pnpm'),
       path.join(home, '.asdf', 'shims'),
+      path.join(home, '.bun', 'bin'),
+      path.join(home, '.opencode', 'bin'),
       '/opt/homebrew/bin',
       '/usr/local/bin'
     ]) add(path.join(base, name))
@@ -154,7 +181,12 @@ async function findAgentExe(id) {
         }
       } catch {}
     }
-    return newestByMtime(cands)
+    const hit = newestByMtime(cands)
+    if (hit) return hit
+    const shellHit = await loginShellWhich(name)
+    // 登录 shell 的输出必须确实指向该命令，避免 alias/函数返回了别的路径
+    const base = path.basename(shellHit || '').replace(/\.(cmd|exe|bat)$/i, '')
+    return base === name ? shellHit : ''
   }
   if (id === 'codex') {
     const cands = []
@@ -206,9 +238,22 @@ async function findAgentExe(id) {
   for (const base of [
     process.env.APPDATA && path.join(process.env.APPDATA, 'npm'),
     process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'nodejs'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs')
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Volta', 'bin'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'pnpm')
   ]) {
     for (const ext of ['.cmd', '.exe']) add(path.join(base, name + ext))
+  }
+  // fnm 各版本的 installation 目录（其后代 bin 里可能有 npm 全局 bin）
+  for (const root of [
+    process.env.APPDATA && path.join(process.env.APPDATA, 'fnm', 'node-versions'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'fnm', 'node-versions')
+  ]) {
+    try {
+      for (const d of fs.readdirSync(root)) {
+        for (const ext of ['.cmd', '.exe']) add(path.join(root, d, 'installation', name + ext))
+      }
+    } catch {}
   }
   return newestByMtime(cands)
 }
@@ -321,7 +366,7 @@ function makeDecoder() {
   return decode
 }
 
-const NOT_FOUND_RE = /不是内部或外部命令|is not recognized as an internal or external command|command not found|不是可运行的程序|No such file or directory/i
+const NOT_FOUND_RE = /不是内部或外部命令|is not recognized as an internal or external command|command not found|(?:^|\n)\s*(?:sh|bash|zsh|dash):\s*\d+:\s*[^\s:]+:\s*not found|不是可运行的程序|No such file or directory/i
 
 function closeError(code, output, name) {
   const tail = String(output || '').trim()
@@ -376,14 +421,16 @@ const REMOTE_AUG_PATH = [
 ].join(':')
 function remoteDetectCmd() {
   const checks = KNOWN_AGENTS.map((a) => `{ ${a.cmd} --version >/dev/null 2>&1 && echo ${a.id}; }`).join('; ')
-  return `env PATH="${REMOTE_AUG_PATH}" sh -c ${JSON.stringify(checks)}`
+  // 必须单引号传给远端 sh -c：双引号会让外层 shell 先把 $v/$(...) 展开掉，
+  // 内层拿到的脚本里变量已为空，探测永远看不到执行体。
+  return `env PATH="${REMOTE_AUG_PATH}" sh -c ${posixQuote(checks)}`
 }
 // 远端探测（带版本）：每行输出 "id<TAB>版本"，供环境页展示当前版本
 function remoteVersionCmd() {
   const checks = KNOWN_AGENTS.map((a) =>
-    `{ v=$(${a.cmd} --version 2>&1 | head -n1); [ -n "$v" ] && printf '${a.id}\\t%s\\n' "$v"; }`
+    `{ if command -v ${a.cmd} >/dev/null 2>&1; then v=$(${a.cmd} --version 2>&1 | head -n1); [ -n "$v" ] && printf '${a.id}\\t%s\\n' "$v"; fi; }`
   ).join('; ')
-  return `env PATH="${REMOTE_AUG_PATH}" sh -c ${JSON.stringify(checks)}`
+  return `env PATH="${REMOTE_AUG_PATH}" sh -c ${posixQuote(checks)}`
 }
 function parseVersionLines(out) {
   const map = {}
@@ -544,7 +591,7 @@ async function prepareInjection(task, env, selection, systemExtra) {
     if (env.kind === 'ssh') {
       const root = String(env.unixPath || '').replace(/\/+$/, '') || '/'
       const argPath = (root === '/' ? '' : root) + '/.zzwork/mcp.json'
-      await require('../../main/services/remotefs').writeFile(env.id, argPath, content)
+      await remoteBridge.remoteFs().writeFile(env.id, argPath, content)
       out.args.push('--mcp-config', argPath, '--strict-mcp-config')
     } else {
       const dir = path.join(task.path, '.zzwork')
@@ -582,7 +629,7 @@ async function writeClaudeSettings(task, env, envVars) {
   try {
     if (env.kind === 'ssh') {
       const argPath = '/tmp/' + name
-      const rf = require('../../main/services/remotefs')
+      const rf = remoteBridge.remoteFs()
       await rf.writeFile(env.id, argPath, content)
       return { argPath, cleanup: () => { try { Promise.resolve(rf.remove(env.id, argPath)).catch(() => {}) } catch {} } }
     }
@@ -612,7 +659,7 @@ function cleanupLegacyClaudeSettings(task, env) {
   try {
     if (env.kind === 'ssh') {
       const root = String(env.unixPath || '').replace(/\/+$/, '') || '/'
-      Promise.resolve(require('../../main/services/remotefs').remove(env.id, (root === '/' ? '' : root) + '/.zzwork/claude-settings.json')).catch(() => {})
+      Promise.resolve(remoteBridge.remoteFs().remove(env.id, (root === '/' ? '' : root) + '/.zzwork/claude-settings.json')).catch(() => {})
       return
     }
     const p = path.join(task.path, '.zzwork', 'claude-settings.json')

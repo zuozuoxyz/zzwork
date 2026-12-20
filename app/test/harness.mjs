@@ -130,11 +130,24 @@ export function prepareSandbox() {
     "if (process.argv.includes('--version')) { console.log('0.16.9'); process.exit(0) }\n" +
     "console.log('ZCODE-FAKE ' + process.argv.slice(2).join(' '))\n")
 
-  // 假 npm：一键安装只记录调用参数
+  // 假 npm：记录调用参数；npm install -g 时为已知包生成一个可探测的 .cmd 存根，
+  // 模拟真实安装后「检测 → 立刻可用」的流程（新手指引安装完会强制重探）。
   const installLog = path.join(TMP_DIR, 'install.log')
   // npm view <pkg> version 用于「有新版才显示更新」：固定返回 9.9.9，其余命令仍只记录 argv
   fs.writeFileSync(path.join(fakeBin, 'npm.cmd'),
-    `@echo off\r\nif "%1"=="view" (\r\n  echo 9.9.9\r\n  exit /b 0\r\n)\r\n>>"%ZZWORK_TEST_INSTALL_LOG%" echo %*\r\necho npm-ok\r\n`)
+    `@echo off\r\nsetlocal EnableDelayedExpansion\r\nif "%1"=="view" (\r\n  echo 9.9.9\r\n  exit /b 0\r\n)\r\n>>"%ZZWORK_TEST_INSTALL_LOG%" echo %*\r\n`
+    + `if "%1"=="install" (\r\n`
+    + `  if "%3"=="opencode-ai" set ZZPKG=opencode\r\n`
+    + `  if "%3"=="@openai/codex" set ZZPKG=codex\r\n`
+    + `  if "%3"=="@anthropic-ai/claude-code" set ZZPKG=claude\r\n`
+    + `  if defined ZZPKG (\r\n`
+    + `    if not exist "%~dp0!ZZPKG!.cmd" (\r\n`
+    + `      >"%~dp0!ZZPKG!.cmd" echo @echo off\r\n`
+    + `      >>"%~dp0!ZZPKG!.cmd" echo echo 9.9.9\r\n`
+    + `    )\r\n`
+    + `  )\r\n`
+    + `)\r\n`
+    + `echo npm-ok\r\n`)
 
   fs.mkdirSync(dirs.shots, { recursive: true })
   return { ...dirs, pickFile, skillDir, fakeBin, localAppData, installLog }
