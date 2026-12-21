@@ -42,6 +42,16 @@ function registryPathValue() {
   }
   return out.join(path.delimiter)
 }
+// Windows 进程 PATH 可能是登录时的旧值；把注册表里的用户/系统 PATH 也合并进来，
+// 这样 Node/Claude 装在 D 盘或改过 PATH 但未重新登录时也能找到。
+function windowsPathDirs() {
+  if (process.platform !== 'win32') return []
+  if (winPathDirsCache.list.length && Date.now() - winPathDirsCache.at < 60000) return winPathDirsCache.list
+  const raw = `${process.env.PATH || ''}${path.delimiter}${registryPathValue()}`
+  const list = [...new Set(raw.split(path.delimiter).map((s) => String(s || '').trim().replace(/^"(.*)"$/, '$1')).filter(Boolean))]
+  winPathDirsCache = { at: Date.now(), list }
+  return list
+}
 function detectGitBash() {
   if (process.platform !== 'win32') return ''
   if (gitBashCache !== undefined) return gitBashCache
@@ -74,7 +84,8 @@ function detectGitBash() {
 // ---- 安装检测（结果缓存 60s / 环境）----
 const detectCache = new Map()
 const shellWhichCache = new Map()
-function clearDetectCache() { detectCache.clear(); shellWhichCache.clear(); gitBashCache = undefined }
+let winPathDirsCache = { at: 0, list: [] }
+function clearDetectCache() { detectCache.clear(); shellWhichCache.clear(); gitBashCache = undefined; winPathDirsCache = { at: 0, list: [] } }
 function sh(cmd, timeoutMs) {
   return new Promise((resolve) => {
     exec(cmd, { timeout: timeoutMs || 6000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
@@ -235,9 +246,8 @@ async function findAgentExe(id) {
   const name = (a && a.cmd) || id
   const cands = []
   const add = (p) => { try { if (p && fs.existsSync(p)) cands.push(p) } catch {} }
-  // 应用内自装 Node 的目录会加入进程 PATH；Windows 的 findAgentExe 也要显式扫描 PATH
-  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue
+  // 进程 PATH + 注册表 PATH（覆盖 Node/Claude 装在 D 盘或 PATH 尚未刷新的情况）
+  for (const dir of windowsPathDirs()) {
     for (const ext of ['.cmd', '.exe']) add(path.join(dir, name + ext))
   }
   for (const base of [
@@ -1265,4 +1275,4 @@ async function runGeneric({ task, agent, prompt, model, envVars, extraArgs, meta
   return { kill: () => killTree(child), child }
 }
 
-module.exports = { runAgent, resolveEnv, detectAgents, detectAgentVersions, clearDetectCache, KNOWN_AGENTS, prepareInjection, envPathShell }
+module.exports = { runAgent, resolveEnv, detectAgents, detectAgentVersions, clearDetectCache, KNOWN_AGENTS, prepareInjection, envPathShell, windowsPathDirs }

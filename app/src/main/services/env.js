@@ -4,7 +4,7 @@ const os = require('os')
 const path = require('path')
 const { exec, execFile } = require('child_process')
 const { scanSkills, scanSkillsRemote, scanMcp, listWslDistros, clearCache, GLOBAL_ENV, skillsRoot, skillRoots, globalMcpPath, parseRemotePath } = require('../../core/envs')
-const { detectAgentVersions, clearDetectCache, KNOWN_AGENTS, envPathShell } = require('../../core/agentRunner')
+const { detectAgentVersions, clearDetectCache, KNOWN_AGENTS, envPathShell, windowsPathDirs } = require('../../core/agentRunner')
 const { runRemote } = require('../../core/sshconn')
 const remotefs = require('./remotefs')
 const secrets = require('./secrets')
@@ -237,6 +237,11 @@ function npmCandidatePaths() {
     } catch {}
   }
   if (process.platform === 'win32') {
+    // 进程 PATH 与注册表 PATH 中所有目录（Node 装在 D 盘、PATH 改过但未重新登录也能命中）
+    for (const dir of windowsPathDirs()) {
+      add(path.join(dir, 'npm.cmd'))
+      add(path.join(dir, 'npm.exe'))
+    }
     // 应用内自动安装的 Node：npm.cmd 在 node 目录根部，必须显式加入候选，
     // 不能只依赖进程 PATH（GUI 启动/路径大小写都可能导致 exec 找不到）
     try {
@@ -404,21 +409,18 @@ async function installAttempt(env, base, proxy) {
       // npm 全局 bin 通常与 npm 同目录（POSIX：<prefix>/bin/npm；Windows：%APPDATA%\\npm\\npm.cmd）。
       // 立即加入 PATH，后续探测/对话无需重启即可找到刚装好的 claude；再按 npm 的全局
       // prefix 补一次，覆盖用户在 .npmrc 里自定义了 prefix 的情况。
-      if (path.isAbsolute(npm)) {
-        rememberAgentBin(path.dirname(npm))
-        exec(`"${npm}" prefix -g`, { timeout: 8000, windowsHide: true, maxBuffer: 1024 * 1024 }, (e2, out2) => {
-          const prefix = String(out2 || '').trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || ''
-          if (!e2 && prefix && path.isAbsolute(prefix)) {
-            rememberAgentBin(process.platform === 'win32' ? prefix : path.join(prefix, 'bin'))
-          }
-          done()
-        })
-        return
-      }
-      if (process.platform === 'win32' && process.env.APPDATA) {
-        rememberAgentBin(path.join(process.env.APPDATA, 'npm'))
-      }
-      done()
+      if (path.isAbsolute(npm)) rememberAgentBin(path.dirname(npm))
+      // 始终问一次 npm 的全局 prefix：Node 装在 D 盘、custom prefix、或 PATH 里的
+      // npm 是裸命令时，只有 prefix 能告诉我们 claude.cmd 真正落在哪。
+      exec(`"${npm}" prefix -g`, { timeout: 8000, windowsHide: true, maxBuffer: 1024 * 1024 }, (e2, out2) => {
+        const prefix = String(out2 || '').trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || ''
+        if (!e2 && prefix && path.isAbsolute(prefix)) {
+          rememberAgentBin(process.platform === 'win32' ? prefix : path.join(prefix, 'bin'))
+        } else if (process.platform === 'win32' && process.env.APPDATA) {
+          rememberAgentBin(path.join(process.env.APPDATA, 'npm'))
+        }
+        done()
+      })
     })
   })
 }
