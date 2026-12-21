@@ -43,14 +43,24 @@ function applyInstalledPath() {
 
 function execFileP(cmd, args, opts = {}) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 600000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+    const done = (err, stdout, stderr) => {
       resolve({ ok: !err, code: err ? (err.code || 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') })
-    })
+    }
+    try {
+      execFile(cmd, args, { timeout: 600000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, ...opts }, done)
+    } catch (e) {
+      // Windows 上 .cmd 脚本/损坏的 PATH 可能同步抛 spawn EINVAL；转成普通失败，让上层走兜底
+      done(e)
+    }
   })
 }
 
+// Windows 的 npm 是 npm.cmd，必须经 cmd.exe 启动，否则 spawn 会报 EINVAL
+function isWinScript(cmd) {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(cmd || ''))
+}
 async function versionOf(exe, args = ['--version']) {
-  const r = await execFileP(exe, args, { timeout: 10000 })
+  const r = await execFileP(exe, args, { timeout: 10000, shell: isWinScript(exe) })
   return r.ok ? (r.stdout || r.stderr).trim() : ''
 }
 
@@ -76,21 +86,34 @@ function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
+function powershellPath() {
+  const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+  return path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+async function powershellP(script, timeout) {
+  let r = await execFileP(powershellPath(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeout })
+  if (!r.ok) r = await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeout })
+  return r
+}
+
 async function curlDownload(url, dest, proxy) {
+  // Windows 优先 PowerShell：部分机器的 curl 是 .cmd shim 或被策略拦截，execFile 会直接 EINVAL
+  if (process.platform === 'win32') {
+    const ps = `Invoke-WebRequest -UseBasicParsing -Uri ${JSON.stringify(url)} -OutFile ${JSON.stringify(dest)}` +
+      (proxy ? ` -Proxy ${JSON.stringify(proxy)}` : '')
+    const p = await powershellP(ps, 900000)
+    if (p.ok) return true
+    const base = ['-fsSL', '--retry', '2', '--connect-timeout', '20', '--max-time', '900', '-o', dest]
+    const c = await execFileP('curl.exe', proxy ? [...base, '--proxy', proxy, url] : [...base, url], { timeout: 900000 })
+    if (c.ok) return true
+    throw new Error('下载失败：' + (p.stderr || p.stdout || c.stderr || c.stdout || '未知错误').slice(0, 500))
+  }
   const base = ['-fsSL', '--retry', '2', '--connect-timeout', '20', '--max-time', '900', '-o', dest]
   let r = await execFileP('curl', [...base, url], { timeout: 900000 })
   if (r.ok) return true
   if (proxy) {
     r = await execFileP('curl', [...base, '--proxy', proxy, url], { timeout: 900000 })
     if (r.ok) return true
-  }
-  // Windows 兜底：PowerShell（没有 curl 或 curl 被策略限制时）
-  if (process.platform === 'win32') {
-    const ps = `Invoke-WebRequest -UseBasicParsing -Uri ${JSON.stringify(url)} -OutFile ${JSON.stringify(dest)}` +
-      (proxy ? ` -Proxy ${JSON.stringify(proxy)}` : '')
-    const p = await execFileP('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 900000 })
-    if (p.ok) return true
-    throw new Error('下载失败：' + (p.stderr || p.stdout || r.stderr || r.stdout || '未知错误').slice(0, 500))
   }
   throw new Error('下载失败：' + (r.stderr || r.stdout || '请检查网络或代理').slice(0, 500))
 }
@@ -108,11 +131,12 @@ async function downloadText(url, proxy) {
 
 async function extract(archive, dest) {
   if (process.platform === 'win32') {
-    // Windows 10+ 自带 bsdtar，可直接解 zip；失败再走 PowerShell
-    let r = await execFileP('tar', ['-xf', archive, '-C', dest], { timeout: 300000 })
+    // 先试系统自带 tar.exe（固定绝对路径，避免 PATH 里的同名 shim），再走 PowerShell
+    const tarExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+    let r = await execFileP(tarExe, ['-xf', archive, '-C', dest], { timeout: 300000 })
     if (r.ok) return
     const ps = `Expand-Archive -LiteralPath ${JSON.stringify(archive)} -DestinationPath ${JSON.stringify(dest)} -Force`
-    r = await execFileP('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 300000 })
+    r = await powershellP(ps, 300000)
     if (r.ok) return
     throw new Error('解压 Node.js 失败：' + (r.stderr || r.stdout || '').slice(0, 500))
   }

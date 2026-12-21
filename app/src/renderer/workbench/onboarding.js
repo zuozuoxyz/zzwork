@@ -281,6 +281,7 @@ async function enterAgentsStep() {
   cur.agentDefs = defs
   cur.agentSel = new Set()
   for (const d of defs) {
+    if (d.id !== 'claude-code') continue
     const inst = known.find((k) => k.id === d.id)
     if ((inst && inst.ok) || d.default) cur.agentSel.add(d.id)
   }
@@ -292,13 +293,15 @@ function renderAgentsList() {
   const rows = (cur.agentDefs || []).map((d) => {
     const inst = known.find((k) => k.id === d.id)
     const ok = !!(inst && inst.ok)
-    const checked = cur.agentSel.has(d.id)
-    return `<label class="onb-row"><input type="checkbox" data-agent="${esc(d.id)}" ${checked ? 'checked' : ''}>
+    const only = d.id === 'claude-code'
+    const checked = only && cur.agentSel.has(d.id)
+    return `<label class="onb-row"${only ? '' : ' style="opacity:.55"'}>
+      <input type="checkbox" data-agent="${esc(d.id)}" ${checked ? 'checked' : ''} ${only ? '' : 'disabled'}>
       <span class="nm">${esc(d.name || d.id)}</span>
-      <span class="onb-tag ${ok ? 'ok' : ''}">${ok ? '已安装' : '未安装'}</span></label>`
+      <span class="onb-tag ${ok ? 'ok' : ''}">${ok ? '已安装' : (only ? '未安装' : '暂不支持')}</span></label>`
   }).join('')
   const body = `<div class="onb-sec">安装智能体</div>
-    <div class="onb-hint">勾选要安装的执行体；已安装的默认勾选。安装完成后会把 Claude Code 设为默认执行体。</div>
+    <div class="onb-hint">新手指引只支持安装 Claude Code；其他执行体已置灰，可在「环境」中手动配置。安装完成后会把 Claude Code 设为默认执行体。</div>
     <div class="onb-list" id="onbAgentList">${rows || '<div class="onb-loading">未发现可选执行体</div>'}</div>
     <div class="onb-status" id="onbAgentStatus"></div>
     <div class="onb-err" id="onbAgentErr" hidden></div>`
@@ -315,7 +318,7 @@ function renderAgentsList() {
 async function submitAgents() {
   if (cur.busy) return
   const known = (cur.detect && cur.detect.list) || []
-  const toInstall = [...cur.agentSel].filter((id) => !(known.find((k) => k.id === id) || {}).ok)
+  const toInstall = [...cur.agentSel].filter((id) => id === 'claude-code').filter((id) => !(known.find((k) => k.id === id) || {}).ok)
   const status = $('#onbAgentStatus')
   const errEl = $('#onbAgentErr')
   const next = $('#onbAgentsNext')

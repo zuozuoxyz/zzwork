@@ -1,11 +1,15 @@
-// 版本更新：查 GitHub 最新 Release → 下载安装包 → 交给系统 shell 启动安装程序（安装后自动拉起新版本）
-// 用 releases/latest 的跳转地址取版本号，避开 GitHub API 的匿名频率限制
+// 版本更新：查内部分发页（public-report /zzwork/<平台>）的最新安装包 → 下载 → 交给系统 shell 启动安装程序
 const { app, net, shell, BrowserWindow } = require('electron')
 const path = require('path')
 const fs = require('fs')
 
-const REPO = 'zuozuoxyz/zzwork'
-const LATEST_URL = `https://github.com/${REPO}/releases/latest`
+// 内部分发页：按平台列出可下载的安装包（报告页），从页面链接解析最新版本与资产
+const BASE = 'https://public-report.nioint.com'
+const PLATFORM_PAGE = {
+  win32: BASE + '/zzwork/windows',
+  darwin: BASE + '/zzwork/mac',
+  linux: BASE + '/zzwork/linux'
+}
 const CHECK_TIMEOUT = 7000
 
 let info = null
@@ -35,27 +39,36 @@ function cmpVersion(a, b) {
   return 0
 }
 
-function fetchLatestTag() {
+function pageUrlForPlatform() {
+  return PLATFORM_PAGE[process.platform] || BASE + '/zzwork/linux'
+}
+
+function fetchText(url) {
   return new Promise((resolve, reject) => {
     let settled = false
-    const finish = (err, tag) => {
+    const req = net.request({ method: 'GET', url })
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { req.abort() } catch {}
+      reject(new Error('检查更新超时'))
+    }, CHECK_TIMEOUT)
+    const finish = (err, text) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { req.abort() } catch {}
       if (err) reject(err)
-      else resolve(tag)
+      else resolve(text)
     }
-    const req = net.request({ method: 'GET', url: LATEST_URL, redirect: 'manual' })
-    const timer = setTimeout(() => finish(new Error('检查更新超时')), CHECK_TIMEOUT)
-    req.on('redirect', (_status, _method, url) => {
-      const m = String(url || '').match(/\/releases\/tag\/([^/?#]+)/i)
-      finish(null, m ? decodeURIComponent(m[1]) : '')
-    })
     req.on('response', (res) => {
-      // 没有跳转说明还没有 Release
-      res.on('data', () => {})
-      res.on('end', () => finish(null, ''))
+      if (res.statusCode !== 200) {
+        res.resume()
+        return finish(new Error('HTTP ' + res.statusCode))
+      }
+      let data = ''
+      res.setEncoding && res.setEncoding('utf8')
+      res.on('data', (c) => { data += c })
+      res.on('end', () => finish(null, data))
       res.on('error', (e) => finish(e))
     })
     req.on('error', (e) => finish(e))
@@ -63,34 +76,88 @@ function fetchLatestTag() {
   })
 }
 
-// payload.latest 仅供回归测试注入版本，正常调用不带参数
+function parseAssets(html, pageUrl) {
+  const out = []
+  const re = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
+  let m
+  while ((m = re.exec(String(html || '')))) {
+    const href = m[1]
+    const name = String(m[2] || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim()
+    const version = parseVersion(name) || parseVersion(href)
+    if (!version) continue
+    let url = href
+    try { url = new URL(href, pageUrl).toString() } catch {}
+    out.push({ name, url, version })
+  }
+  return out
+}
+
+function assetScore(asset) {
+  const n = String(asset.name || '').toLowerCase()
+  if (process.platform === 'win32') {
+    if (n.endsWith('-setup.exe')) return 100
+    if (n.endsWith('.exe') && !n.includes('portable')) return 80
+    if (n.endsWith('.exe')) return 40
+    return 0
+  }
+  if (process.platform === 'darwin') {
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+    if (n.endsWith('.dmg') && n.includes(arch)) return 100
+    if (n.endsWith('.dmg')) {
+      // 页面只有另一种架构时不要误下（如 x64 机器下 arm64 包）
+      if (/-(arm64|x64|x86_64)\.dmg$/i.test(n)) return 0
+      return 60
+    }
+    if (n.endsWith('.zip') && n.includes(arch)) return 30
+    return 0
+  }
+  if (n.endsWith('.appimage')) return 100
+  if (n.endsWith('.deb')) return 80
+  if (n.endsWith('.tar.gz')) return 60
+  return 0
+}
+
+function pickBestAsset(assets) {
+  const valid = (assets || []).filter((a) => assetScore(a) > 0)
+  if (!valid.length) return null
+  valid.sort((a, b) => cmpVersion(b.version, a.version) || assetScore(b) - assetScore(a))
+  return valid[0]
+}
+
 async function check(payload) {
   const current = app.getVersion()
   const my = ++seq
-  let tag = payload && payload.latest ? String(payload.latest) : ''
+  const pageUrl = pageUrlForPlatform()
+  let version = payload && payload.latest ? parseVersion(payload.latest) : ''
+  let asset = null
   let error = ''
-  if (!tag) {
-    try { tag = await fetchLatestTag() } catch (e) { error = String((e && e.message) || e) }
+  try {
+    const html = await fetchText(pageUrl)
+    const all = parseAssets(html, pageUrl).filter((a) => assetScore(a) > 0)
+    if (!version && all.length) {
+      version = all.reduce((best, a) => cmpVersion(a.version, best) > 0 ? a.version : best, all[0].version)
+    }
+    const same = version ? all.filter((a) => a.version === version) : all
+    asset = pickBestAsset(same)
+    if (!version && asset) version = asset.version
+  } catch (e) {
+    error = String((e && e.message) || e)
   }
-  const version = parseVersion(tag)
   const res = {
     current,
     latest: version ? 'v' + version : '',
     version,
     hasUpdate: !!version && !error && cmpVersion(version, current) > 0,
-    error
+    error,
+    assetUrl: asset ? asset.url : '',
+    assetName: asset ? asset.name : '',
+    pageUrl
   }
   if (my === seq) {
     info = res
     broadcast({ type: 'status', ...res })
   }
   return res
-}
-
-function assetName(version) {
-  if (process.platform === 'win32') return `zzwork-${version}-setup.exe`
-  if (process.platform === 'linux') return `zzwork-${version}.AppImage`
-  return `zzwork-${version}-mac-${process.arch === 'arm64' ? 'arm64' : 'x64'}.dmg`
 }
 
 function download(url, file) {
@@ -166,14 +233,19 @@ async function install() {
   if (downloading) return { ok: false, reason: 'busy' }
   if (!info || !info.hasUpdate) return { ok: false, reason: 'latest' }
   if (!app.isPackaged) return { ok: false, reason: 'dev' }
-  // Linux 暂无稳定的自更新通道（AppImage 需手动替换）：打开 Release 页面由用户下载
+  // Linux 暂无稳定的静默自更新通道：打开当前平台的下载页由用户下载替换
   if (process.platform === 'linux') {
-    try { await shell.openExternal(LATEST_URL) } catch {}
-    return { ok: false, reason: 'linux', message: '已在浏览器打开下载页，请下载新版 AppImage 替换后重启' }
+    try { await shell.openExternal(info.assetUrl || info.pageUrl || pageUrlForPlatform()) } catch {}
+    return { ok: false, reason: 'linux', message: '已在浏览器打开下载页，请下载新版安装包替换后重启' }
   }
   const version = info.version
-  const asset = assetName(version)
-  const url = `https://github.com/${REPO}/releases/download/v${version}/${asset}`
+  const url = info.assetUrl
+  const asset = info.assetName || path.basename(String(url || '')) || ('zzwork-' + version)
+  if (!url) {
+    const message = '未找到适配当前平台的升级包，请打开下载页手动下载'
+    broadcast({ type: 'error', message })
+    return { ok: false, reason: 'asset', message }
+  }
   const dir = path.join(app.getPath('temp'), 'zzwork-update', 'v' + version)
   const file = path.join(dir, asset)
   downloading = true
