@@ -235,6 +235,11 @@ async function findAgentExe(id) {
   const name = (a && a.cmd) || id
   const cands = []
   const add = (p) => { try { if (p && fs.existsSync(p)) cands.push(p) } catch {} }
+  // 应用内自装 Node 的目录会加入进程 PATH；Windows 的 findAgentExe 也要显式扫描 PATH
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue
+    for (const ext of ['.cmd', '.exe']) add(path.join(dir, name + ext))
+  }
   for (const base of [
     process.env.APPDATA && path.join(process.env.APPDATA, 'npm'),
     process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'nodejs'),

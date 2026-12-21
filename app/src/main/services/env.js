@@ -237,6 +237,13 @@ function npmCandidatePaths() {
     } catch {}
   }
   if (process.platform === 'win32') {
+    // 应用内自动安装的 Node：npm.cmd 在 node 目录根部，必须显式加入候选，
+    // 不能只依赖进程 PATH（GUI 启动/路径大小写都可能导致 exec 找不到）
+    try {
+      const nd = nodeRuntime.installedDir() || nodeRuntime.managedDir()
+      add(path.join(nd, 'npm.cmd'))
+      add(path.join(nd, 'npm'))
+    } catch {}
     if (process.env.APPDATA) add(path.join(process.env.APPDATA, 'npm', 'npm.cmd'))
     for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']]) {
       if (base) add(path.join(base, 'nodejs', 'npm.cmd'))
