@@ -4,7 +4,7 @@ const os = require('os')
 const path = require('path')
 const { exec, execFile } = require('child_process')
 const { scanSkills, scanSkillsRemote, scanMcp, listWslDistros, clearCache, GLOBAL_ENV, skillsRoot, skillRoots, globalMcpPath, parseRemotePath } = require('../../core/envs')
-const { detectAgentVersions, clearDetectCache, KNOWN_AGENTS, envPathShell, windowsPathDirs } = require('../../core/agentRunner')
+const { detectAgentVersions, clearDetectCache, KNOWN_AGENTS, envPathShell, windowsPathDirs, findAgentExe } = require('../../core/agentRunner')
 const { runRemote } = require('../../core/sshconn')
 const remotefs = require('./remotefs')
 const secrets = require('./secrets')
@@ -326,6 +326,48 @@ async function nodeStatus() {
   return { ok: true, npm, dir, managed: nodeRuntime.installedDir() }
 }
 
+// Windows 排查：把 PATH、npm/claude 实际解析结果、安装目录都带回来，供用户复制反馈
+function execText(cmd, timeout = 8000) {
+  return new Promise((resolve) => {
+    exec(cmd, { timeout, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, out: String(stdout || '').trim(), err: String(stderr || (err && err.message) || '').trim() })
+    })
+  })
+}
+async function diagnose() {
+  const npm = await resolveNpm()
+  const candidates = npmCandidatePaths().map((p) => ({ path: p, exists: (() => { try { return fs.existsSync(p) } catch { return false } })() }))
+  const whereOf = async (n) => process.platform === 'win32' ? execText(`where ${n}`) : { ok: false, out: '', err: 'not windows' }
+  const [whereNode, whereNpm, whereClaude, prefix, root] = await Promise.all([
+    whereOf('node'), whereOf('npm'), whereOf('claude'),
+    npm ? execText(`"${npm}" prefix -g`) : { ok: false, out: '', err: 'npm not found' },
+    npm ? execText(`"${npm}" root -g`) : { ok: false, out: '', err: 'npm not found' }
+  ])
+  let agents = null
+  try { agents = await detectAgentVersions({ kind: 'local' }, true) } catch (e) { agents = { error: String((e && e.message) || e) } }
+  let claudeExe = ''
+  try { claudeExe = await findAgentExe('claude-code') } catch {}
+  return {
+    platform: process.platform,
+    arch: process.arch,
+    appVersion: (() => { try { return require('electron').app.getVersion() } catch { return '' } })(),
+    env: {
+      APPDATA: process.env.APPDATA || '', LOCALAPPDATA: process.env.LOCALAPPDATA || '',
+      ProgramFiles: process.env.ProgramFiles || '', USERPROFILE: process.env.USERPROFILE || ''
+    },
+    pathDirs: windowsPathDirs(),
+    rawPath: process.env.PATH || '',
+    managedNode: nodeRuntime.installedDir() || nodeRuntime.managedDir(),
+    npm,
+    npmCandidates: candidates,
+    where: { node: whereNode, npm: whereNpm, claude: whereClaude },
+    npmPrefix: prefix,
+    npmRoot: root,
+    agents,
+    claudeExe
+  }
+}
+
 // 一键安装：npm 全局安装（本机 / WSL / SSH）；包名只来自白名单
 // 远端必须用补全后的 PATH：裸 sh -lc 会落到系统旧版 node（如 Ubuntu 的 v10）且全局目录通常无写权限
 const NODE_ENV_HINT = /EACCES|Unsupported engine|Not compatible with your version of node/i
@@ -553,6 +595,7 @@ module.exports = {
     ipcMain.handle('zz:env:test', (_e, p) => testConnection(buildEnv(p || {})))
     ipcMain.handle('zz:env:install', (_e, p) => install(p || {}, p && p.agentId, { proxy: p && p.proxy }))
     ipcMain.handle('zz:env:nodeStatus', () => nodeStatus())
+    ipcMain.handle('zz:env:diagnose', () => diagnose())
     ipcMain.handle('zz:env:installNode', (_e, p) => nodeRuntime.install({ proxy: p && p.proxy }))
     ipcMain.handle('zz:env:update', (_e, p) => update(p || {}, p && p.agentId, { proxy: p && p.proxy }))
     ipcMain.handle('zz:env:latest', (_e, p) => latestVersions(p || {}))

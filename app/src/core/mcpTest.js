@@ -31,7 +31,9 @@ function commandParts(raw) {
 function spawnCommand(cmd, args, opts) {
   const isWin = process.platform === 'win32'
   const isPath = /[\\/]/.test(cmd) || /\.exe$/i.test(cmd)
-  if (isWin && !isPath) {
+  // Windows 的 .cmd/.bat 即使给了绝对路径也必须经 cmd.exe；否则 spawn 报 EINVAL
+  const needsShell = isWin && (!isPath || /\.(cmd|bat)$/i.test(cmd))
+  if (needsShell) {
     const q = (s) => (/[\s"]/.test(String(s)) ? '"' + String(s).replace(/"/g, '\\"') + '"' : String(s))
     return spawn([cmd, ...args].map(q).join(' '), { ...(opts || {}), shell: true })
   }

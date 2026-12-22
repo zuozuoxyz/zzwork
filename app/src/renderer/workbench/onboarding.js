@@ -271,7 +271,7 @@ async function submitModel() {
 // ---- 步骤 2：智能体 ----
 async function enterAgentsStep() {
   renderOverlay(`<div class="onb-sec">安装智能体</div>
-    <div class="onb-hint">正在检测本机已安装的执行体…</div><div class="onb-loading">检测中…</div>`, '')
+    <div class="onb-hint">正在检测本机已安装的执行体…（Claude Code 首次启动可能较慢，最多等待 5 分钟）</div><div class="onb-loading">检测中…</div>`, '')
   let det = { list: [] }
   try { det = await envApi('detect', { kind: 'local', force: true }) } catch {}
   if (!cur) return
@@ -304,9 +304,29 @@ function renderAgentsList() {
     <div class="onb-hint">新手指引只支持安装 Claude Code；其他执行体已置灰，可在「环境」中手动配置。安装完成后会把 Claude Code 设为默认执行体。</div>
     <div class="onb-list" id="onbAgentList">${rows || '<div class="onb-loading">未发现可选执行体</div>'}</div>
     <div class="onb-status" id="onbAgentStatus"></div>
-    <div class="onb-err" id="onbAgentErr" hidden></div>`
+    <div class="onb-err" id="onbAgentErr" hidden></div>
+    <div class="frow" style="margin-top:8px"><button class="btn sm" id="onbEnvDiag">环境诊断</button></div>`
   renderOverlay(body, navButtons('onbAgentsNext', '安装并继续'))
   bindPrev()
+  const diag = $('#onbEnvDiag')
+  if (diag) diag.addEventListener('click', async () => {
+    diag.disabled = true
+    diag.textContent = '诊断中…'
+    let d = null
+    try { d = await envApi('diagnose') } catch (e) { toast('诊断失败：' + (e.message || String(e)), 'err', 5000) }
+    diag.disabled = false
+    diag.textContent = '环境诊断'
+    if (!d) return
+    const out = await openModal({
+      title: '环境诊断',
+      wide: true,
+      fields: [{ name: 'diag', type: 'textarea', rows: 18, value: JSON.stringify(d, null, 2), readonly: true }],
+      okText: '复制', cancelText: '关闭'
+    })
+    if (out && out.diag) {
+      try { await navigator.clipboard.writeText(out.diag); toast('诊断信息已复制') } catch { toast('复制失败，可手动选择文本复制', 'err') }
+    }
+  })
   host.querySelectorAll('[data-agent]').forEach((cb) => cb.addEventListener('change', () => {
     if (cb.checked) cur.agentSel.add(cb.getAttribute('data-agent'))
     else cur.agentSel.delete(cb.getAttribute('data-agent'))

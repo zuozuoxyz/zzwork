@@ -88,7 +88,9 @@ let winPathDirsCache = { at: 0, list: [] }
 function clearDetectCache() { detectCache.clear(); shellWhichCache.clear(); gitBashCache = undefined; winPathDirsCache = { at: 0, list: [] } }
 function sh(cmd, timeoutMs) {
   return new Promise((resolve) => {
-    exec(cmd, { timeout: timeoutMs || 6000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
+    const child = exec(cmd, { timeout: timeoutMs || 6000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
+    // 某些 CLI（尤其 Windows 上的 claude.cmd）在 stdin 未关闭时会等待输入而挂住
+    try { child.stdin && child.stdin.end() } catch {}
   })
 }
 // GUI 启动的应用拿不到用户 shell 配置里的 PATH。原生探测和常见目录都没找到时，
@@ -488,9 +490,13 @@ async function detectAgentVersions(env, force) {
       const found = await Promise.all(KNOWN_AGENTS.map(async (a) => {
         const base = a.cmd || a.id
         if (await commandExists(base)) {
-          // 找到不代表能跑（npm shim 可能指向缺失的二进制），用 --version 验证
-          const ver = await sh(`"${base}" --version`, 5000)
-          return ver && ver.trim() ? [a.id, ver.trim()] : null
+          // 找到不代表能跑（npm shim 可能指向缺失的二进制），用 --version 验证。
+          // Windows 上 claude.cmd 首次启动可能被安全软件拖到十几秒；超时但文件确实
+          // 在 PATH 里时仍按已安装处理，避免新手指引误判。
+          const ver = await sh(`"${base}" --version`, a.id === 'claude-code' ? 300000 : 5000)
+          if (ver && ver.trim()) return [a.id, ver.trim()]
+          if (a.id === 'claude-code' && process.platform === 'win32') return [a.id, '']
+          return null
         }
         // PATH 上没有：查应用内自装 / GUI 应用随附 CLI 的常见位置
         const exe = await findAgentExe(a.id)
@@ -500,8 +506,12 @@ async function detectAgentVersions(env, force) {
         if (process.platform !== 'win32' && !/\.(c?js)$/i.test(exe)) {
           probe = `env PATH=${posixQuote(path.dirname(exe) + ':' + (process.env.PATH || ''))} ${posixQuote(exe)} --version`
         }
-        const ver = await sh(probe, 12000)
-        return ver && ver.trim() ? [a.id, ver.trim()] : null
+        const ver = await sh(probe, a.id === 'claude-code' ? 300000 : 12000)
+        if (ver && ver.trim()) return [a.id, ver.trim()]
+        // 文件确实存在但 --version 超时/无输出（Windows shim/安全软件/首次启动）：
+        // Claude Code 仍视为已安装，避免新手指引误判为未安装
+        if (a.id === 'claude-code') return [a.id, '']
+        return null
       }))
       for (const pair of found) if (pair) versions[pair[0]] = pair[1]
     } else if (env.kind === 'wsl') {
@@ -1275,4 +1285,4 @@ async function runGeneric({ task, agent, prompt, model, envVars, extraArgs, meta
   return { kill: () => killTree(child), child }
 }
 
-module.exports = { runAgent, resolveEnv, detectAgents, detectAgentVersions, clearDetectCache, KNOWN_AGENTS, prepareInjection, envPathShell, windowsPathDirs }
+module.exports = { runAgent, resolveEnv, detectAgents, detectAgentVersions, clearDetectCache, KNOWN_AGENTS, prepareInjection, envPathShell, windowsPathDirs, findAgentExe }

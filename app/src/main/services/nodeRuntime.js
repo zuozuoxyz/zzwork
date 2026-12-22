@@ -32,7 +32,12 @@ function applyPath(dir) {
   const bin = binDir(dir)
   const cur = String(process.env.PATH || '')
   const parts = cur.split(path.delimiter)
-  if (!parts.includes(bin)) process.env.PATH = bin + path.delimiter + cur
+  if (parts.includes(bin)) return
+  // Windows 上用户经常自装 Node 到 D 盘：托管 Node 只作为兜底，追加到 PATH 末尾，
+  // 避免 AppData 里的 Managed Node 抢在用户 Node 前面导致 CLI 启动异常。
+  process.env.PATH = process.platform === 'win32' && cur
+    ? cur + path.delimiter + bin
+    : bin + path.delimiter + cur
 }
 
 function applyInstalledPath() {
